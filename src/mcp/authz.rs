@@ -71,6 +71,7 @@ pub const TOOL_SCOPES: &[(&str, Scope)] = &[
     ("spam_sender_remove", Scope::Modify),
     ("spam_samples_destroy", Scope::Modify),
     ("mail_send", Scope::Send),
+    ("mail_send_draft", Scope::Send),
     ("mail_vacation_set", Scope::Send),
     // A Sieve script can redirect mail to any address.
     ("sieve_put", Scope::Send),

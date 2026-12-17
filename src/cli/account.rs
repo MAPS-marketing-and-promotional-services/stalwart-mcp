@@ -1023,6 +1023,7 @@ fn account_config(entry: &AccountEntry) -> AccountConfig {
         username: entry.username.clone(),
         password_env,
         password_command,
+        default_from: None,
     }
 }
 

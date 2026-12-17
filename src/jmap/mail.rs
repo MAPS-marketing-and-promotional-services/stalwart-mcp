@@ -113,8 +113,10 @@ const MAX_SPAM_HEADER_BYTES: usize = 8 * 1024;
 const MAX_SPAM_HEADER_NAME_BYTES: usize = 128;
 const JMAP_MAIL: &str = "urn:ietf:params:jmap:mail";
 const JMAP_BLOB: &str = "urn:ietf:params:jmap:blob";
+const JMAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 const EMAIL_GET: &str = "Email/get";
 const EMAIL_PARSE: &str = "Email/parse";
+const EMAIL_SUBMISSION_SET: &str = "EmailSubmission/set";
 const BLOB_GET: &str = "Blob/get";
 
 /// `Email/get` for the full raw header list (RFC 8621 section 4.1.3,
@@ -314,17 +316,37 @@ pub struct BatchEmailResult {
     pub truncated_count: usize,
 }
 
+/// An already-uploaded blob to attach to a draft or outgoing email.
+#[derive(Debug, Clone)]
+pub struct ComposeAttachment {
+    pub blob_id: String,
+    pub name: String,
+    pub content_type: String,
+}
+
+/// Threading and recipient metadata extracted from a message being replied to.
+#[derive(Debug, Default)]
+pub struct ReplyHeaders {
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub recipient_addresses: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct ComposeEmail<'a> {
-    /// The preferred identity's email; the From header is always the address
-    /// of the identity picked from it (often a login name, matching none).
+    /// Preferred identity email or id. When `from_explicit` is true, fails
+    /// loudly if no server identity matches instead of falling back.
     pub from: &'a str,
+    pub from_explicit: bool,
     pub to: &'a [String],
     pub cc: &'a [String],
+    pub bcc: &'a [String],
     pub subject: &'a str,
     pub body: &'a str,
+    pub html_body: Option<&'a str>,
+    pub attachments: &'a [ComposeAttachment],
     pub in_reply_to: Option<&'a str>,
-    pub references: Option<&'a str>,
+    pub references: &'a [String],
 }
 
 impl JmapClient {
@@ -832,50 +854,81 @@ impl JmapClient {
         updated_count(&response)
     }
 
-    /// The identity to send as: the one whose email matches `preferred`, else
-    /// the account's first identity (`Identity/get`).
-    async fn sender(&self, preferred: &str) -> Result<Sender, AppError> {
+    /// Resolve the sending identity. When `explicit` is true, requires an exact
+    /// match by identity email (case-insensitive) or id and fails loudly with
+    /// available identities otherwise.
+    async fn sender(&self, preferred: &str, explicit: bool) -> Result<Sender, AppError> {
         let mut request = self.client.build();
         request.get_identity();
         let identity_response = request
             .send_get_identity()
             .await
             .map_err(|e| AppError::JmapRequest(e.to_string()))?;
-        sender_from(identity_response.list(), preferred)
+        if explicit {
+            sender_from_explicit(identity_response.list(), preferred)
+        } else {
+            sender_from(identity_response.list(), preferred)
+        }
     }
 
-    /// Create a draft in Drafts and return its server id. Its From header is
-    /// the address of the identity `send_email` would use, because
-    /// `compose.from` may be a plain login name.
+    /// Return the first account identity email matching any address in `candidates`
+    /// (used to reply from the same identity the original email was sent to).
+    pub async fn match_identity_email(
+        &self,
+        candidates: &[String],
+    ) -> Result<Option<String>, AppError> {
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut request = self.client.build();
+        request.get_identity();
+        let identity_response = request
+            .send_get_identity()
+            .await
+            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let identities = identity_response.list();
+        for addr in candidates {
+            if let Some(found) = identities
+                .iter()
+                .filter_map(|i| i.email())
+                .find(|e| e.eq_ignore_ascii_case(addr))
+            {
+                return Ok(Some(found.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Upload raw attachment bytes to the JMAP upload endpoint and return the `blobId`.
+    pub async fn upload_attachment_blob(
+        &self,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<String, AppError> {
+        let uploaded = self
+            .raw()?
+            .upload(&self.upload_url_template(), content_type, bytes)
+            .await?;
+        Ok(uploaded.blob_id)
+    }
+
+    /// Create a draft in Drafts and return its server id.
     pub async fn create_draft(&self, compose: &ComposeEmail<'_>) -> Result<String, AppError> {
-        // Find the Drafts mailbox
         let drafts_id = self
             .resolve_special_mailbox("Drafts")
             .await?
             .ok_or_else(|| AppError::NotFound("Drafts mailbox not found".into()))?;
-        let sender = self.sender(compose.from).await?;
+        let sender = self.sender(compose.from, compose.from_explicit).await?;
 
         let mut request = self.client.build();
         let email = request.set_email().account_id(&self.account_id).create();
-
-        email
-            .mailbox_ids([&drafts_id])
-            .keywords(["$draft", "$seen"])
-            .from([sender.address])
-            .to(compose.to.iter().map(|a| a.as_str()))
-            .subject(compose.subject)
-            .body_value("1".to_string(), compose.body)
-            .text_body(email::EmailBodyPart::new().part_id("1"));
-
-        if !compose.cc.is_empty() {
-            email.cc(compose.cc.iter().map(|a| a.as_str()));
-        }
-        if let Some(irt) = compose.in_reply_to {
-            email.in_reply_to([irt]);
-        }
-        if let Some(refs) = compose.references {
-            email.references([refs]);
-        }
+        fill_email_fields(
+            email,
+            &drafts_id,
+            &["$draft", "$seen"],
+            sender.address,
+            compose,
+        );
         let create_id = creation_id(email.create_id())?;
 
         let mut response = request
@@ -887,46 +940,22 @@ impl JmapClient {
     }
 
     /// Send an email via EmailSubmission and return the server id of the copy
-    /// stored in Sent (no `$draft` keyword). It is sent as the identity whose
-    /// email matches `compose.from`, else the account's first identity, and
-    /// that identity's address becomes the From header. If the submission is
-    /// rejected, the stored copy is destroyed again.
+    /// stored in Sent (no `$draft` keyword). If the submission is rejected,
+    /// the stored copy is destroyed again.
     pub async fn send_email(&self, compose: &ComposeEmail<'_>) -> Result<String, AppError> {
-        // Find the Sent mailbox
         let sent_id = self
             .resolve_special_mailbox("Sent")
             .await?
             .ok_or_else(|| AppError::NotFound("Sent mailbox not found".into()))?;
 
-        let sender = self.sender(compose.from).await?;
+        let sender = self.sender(compose.from, compose.from_explicit).await?;
 
         let mut request = self.client.build();
 
-        // Create the email in Sent. The From header is the identity's address:
-        // the server matches the submission's sender against the identity, and
-        // `compose.from` may be a plain login name.
         let email = request.set_email().account_id(&self.account_id).create();
-        email
-            .mailbox_ids([&sent_id])
-            .keywords(["$seen"])
-            .from([sender.address])
-            .to(compose.to.iter().map(|a| a.as_str()))
-            .subject(compose.subject)
-            .body_value("1".to_string(), compose.body)
-            .text_body(email::EmailBodyPart::new().part_id("1"));
-
-        if !compose.cc.is_empty() {
-            email.cc(compose.cc.iter().map(|a| a.as_str()));
-        }
-        if let Some(irt) = compose.in_reply_to {
-            email.in_reply_to([irt]);
-        }
-        if let Some(refs) = compose.references {
-            email.references([refs]);
-        }
+        fill_email_fields(email, &sent_id, &["$seen"], sender.address, compose);
         let email_create_id = creation_id(email.create_id())?;
 
-        // Create submission referencing the created email by its creation id
         let submission = request
             .set_email_submission()
             .account_id(&self.account_id)
@@ -937,9 +966,6 @@ impl JmapClient {
             .email_id(format!("#{email_create_id}"));
         let submission_create_id = creation_id(submission.create_id())?;
 
-        // Both method responses are needed: Email/set carries the email id,
-        // EmailSubmission/set says whether it was actually submitted.
-        // (send_set_email_submission would parse both as EmailSubmission/set.)
         let response = request
             .send()
             .await
@@ -952,7 +978,6 @@ impl JmapClient {
         let email_id = email_id?;
 
         if let Err(e) = submitted {
-            // The copy in Sent was stored but never submitted: remove it.
             return Err(
                 match self.bulk_destroy(std::slice::from_ref(&email_id)).await {
                     Ok(_) => e,
@@ -966,26 +991,134 @@ impl JmapClient {
         Ok(email_id)
     }
 
-    /// Get the Message-ID header of an email (for reply threading)
-    pub async fn get_message_id(&self, email_id: &str) -> Result<Option<String>, AppError> {
+    /// Submit an existing draft via `EmailSubmission/set` and atomically move it
+    /// from Drafts to Sent (removing `$draft`) via `onSuccessUpdateEmail`.
+    pub async fn send_draft(
+        &self,
+        draft_id: &str,
+        explicit_from: Option<&str>,
+    ) -> Result<String, AppError> {
+        let mut request = self.client.build();
+        request
+            .get_email()
+            .account_id(&self.account_id)
+            .ids([draft_id])
+            .properties([
+                email::Property::Id,
+                email::Property::Keywords,
+                email::Property::From,
+            ]);
+        let response = request
+            .send_get_email()
+            .await
+            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let email = response
+            .list()
+            .first()
+            .ok_or_else(|| AppError::NotFound(format!("Draft {draft_id} not found")))?;
+
+        if !email.keywords().contains(&"$draft") {
+            return Err(AppError::Refused(format!(
+                "Email {draft_id} is not a draft (missing $draft keyword); refusing to send"
+            )));
+        }
+
+        let sender = if let Some(from) = explicit_from {
+            self.sender(from, true).await?
+        } else if let Some(draft_from) = email
+            .from()
+            .and_then(|addrs| addrs.first())
+            .map(|a| a.email())
+        {
+            self.sender(draft_from, true).await?
+        } else {
+            let preferred = self.default_from().unwrap_or(self.username());
+            self.sender(preferred, false).await?
+        };
+
+        let sent_id = self
+            .resolve_special_mailbox("Sent")
+            .await?
+            .ok_or_else(|| AppError::NotFound("Sent mailbox not found".into()))?;
+
+        let raw = self.raw()?;
+        let args = json!({
+            "accountId": raw.account_id(),
+            "create": {
+                "s0": {
+                    "identityId": sender.identity_id,
+                    "emailId": draft_id,
+                }
+            },
+            "onSuccessUpdateEmail": {
+                "#s0": {
+                    "mailboxIds": { sent_id: true },
+                    "keywords/$draft": null,
+                    "keywords/$seen": true,
+                }
+            }
+        });
+        let mut set_resp: crate::jmap::raw::SetResponse = raw
+            .call_as(&[JMAP_MAIL, JMAP_SUBMISSION], EMAIL_SUBMISSION_SET, args)
+            .await?;
+        let created = set_resp.created_one(EMAIL_SUBMISSION_SET, "s0")?;
+        let submission_id = created
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok(submission_id)
+    }
+
+    /// Fetch threading headers (`Message-ID`, `References`) and recipient
+    /// addresses (`To`, `Cc`) of an email being replied to.
+    pub async fn get_reply_headers(&self, email_id: &str) -> Result<ReplyHeaders, AppError> {
         let mut request = self.client.build();
         request
             .get_email()
             .account_id(&self.account_id)
             .ids([email_id])
-            .properties([email::Property::MessageId]);
+            .properties([
+                email::Property::MessageId,
+                email::Property::References,
+                email::Property::To,
+                email::Property::Cc,
+            ]);
 
         let response = request
             .send_get_email()
             .await
             .map_err(|e| AppError::JmapRequest(e.to_string()))?;
 
-        Ok(response
-            .list()
-            .first()
-            .and_then(|e| e.message_id())
-            .and_then(|ids| ids.first())
-            .map(|s| s.to_string()))
+        let Some(email) = response.list().first() else {
+            return Ok(ReplyHeaders::default());
+        };
+
+        let msg_id = email.message_id().and_then(|ids| ids.first()).cloned();
+        let mut refs: Vec<String> = email.references().map(|r| r.to_vec()).unwrap_or_default();
+        if let Some(ref mid) = msg_id
+            && !refs.iter().any(|r| r == mid)
+        {
+            refs.push(mid.clone());
+        }
+
+        let mut recipients: Vec<String> = Vec::new();
+        for addrs in [email.to(), email.cc()].into_iter().flatten() {
+            for a in addrs {
+                recipients.push(a.email().to_string());
+            }
+        }
+
+        Ok(ReplyHeaders {
+            in_reply_to: msg_id,
+            references: refs,
+            recipient_addresses: recipients,
+        })
+    }
+
+    /// Get the Message-ID header of an email (for reply threading)
+    pub async fn get_message_id(&self, email_id: &str) -> Result<Option<String>, AppError> {
+        Ok(self.get_reply_headers(email_id).await?.in_reply_to)
     }
 
     pub async fn get_email(&self, email_id: &str) -> Result<EmailDetail, AppError> {
@@ -1679,10 +1812,53 @@ struct Sender {
     address: email::EmailAddress,
 }
 
-/// The sender for `preferred` from an `Identity/get` list (see `pick_identity`).
-/// Identities without an id or email are skipped.
-fn sender_from(identities: &[Identity], preferred: &str) -> Result<Sender, AppError> {
-    let identities: Vec<SendingIdentity<'_>> = identities
+fn fill_email_fields(
+    email: &mut email::Email<jmap_client::Set>,
+    mailbox_id: &str,
+    keywords: &[&str],
+    from: email::EmailAddress,
+    compose: &ComposeEmail<'_>,
+) {
+    email
+        .mailbox_ids([mailbox_id])
+        .keywords(keywords.iter().copied())
+        .from([from])
+        .to(compose.to.iter().map(|a| a.as_str()))
+        .subject(compose.subject)
+        .body_value("1".to_string(), compose.body)
+        .text_body(email::EmailBodyPart::new().part_id("1"));
+
+    if let Some(html) = compose.html_body {
+        email.body_value("2".to_string(), html).html_body(
+            email::EmailBodyPart::new()
+                .part_id("2")
+                .content_type("text/html"),
+        );
+    }
+    if !compose.cc.is_empty() {
+        email.cc(compose.cc.iter().map(|a| a.as_str()));
+    }
+    if !compose.bcc.is_empty() {
+        email.bcc(compose.bcc.iter().map(|a| a.as_str()));
+    }
+    for att in compose.attachments {
+        email.attachment(
+            email::EmailBodyPart::new()
+                .blob_id(att.blob_id.as_str())
+                .name(att.name.as_str())
+                .content_type(att.content_type.as_str()),
+        );
+    }
+    if let Some(irt) = compose.in_reply_to {
+        email.in_reply_to([irt]);
+    }
+    if !compose.references.is_empty() {
+        email.references(compose.references.iter().map(String::as_str));
+    }
+}
+
+fn sending_identities(identities: &[Identity]) -> Vec<SendingIdentity<'_>> {
+    identities
         .iter()
         .filter_map(|i| {
             Some(SendingIdentity {
@@ -1691,7 +1867,42 @@ fn sender_from(identities: &[Identity], preferred: &str) -> Result<Sender, AppEr
                 name: i.name(),
             })
         })
-        .collect();
+        .collect()
+}
+
+/// Resolve an explicit `from` (email or identity id). Fails loudly with the
+/// known identity emails when nothing matches so callers never silently send
+/// from the wrong address.
+fn sender_from_explicit(identities: &[Identity], requested: &str) -> Result<Sender, AppError> {
+    let trimmed = requested.trim();
+    let available = sending_identities(identities);
+    let matched = available
+        .iter()
+        .find(|i| i.email.eq_ignore_ascii_case(trimmed) || i.id == trimmed)
+        .copied();
+    match matched {
+        Some(identity) => Ok(Sender {
+            identity_id: identity.id.to_string(),
+            address: identity.sender_address(),
+        }),
+        None => {
+            let known: Vec<&str> = available.iter().map(|i| i.email).collect();
+            Err(AppError::Refused(format!(
+                "Sending identity '{trimmed}' not found. Available identities: {}",
+                if known.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    known.join(", ")
+                }
+            )))
+        }
+    }
+}
+
+/// The sender for `preferred` from an `Identity/get` list (see `pick_identity`).
+/// Identities without an id or email are skipped.
+fn sender_from(identities: &[Identity], preferred: &str) -> Result<Sender, AppError> {
+    let identities = sending_identities(identities);
     let identity = pick_identity(&identities, preferred)
         .ok_or_else(|| AppError::JmapRequest("No identity found for sending".into()))?;
     Ok(Sender {
@@ -1920,6 +2131,26 @@ mod set_response_tests {
         );
 
         assert!(sender_from(&[], "alice").is_err());
+    }
+
+    #[test]
+    fn explicit_sender_fails_loudly_on_unknown_identity() {
+        let identities: Vec<Identity> = serde_json::from_str(
+            r#"[{"id":"i1","name":"Nat Test","email":"nat@mailtest.binadasar.com"},
+                {"id":"i2","name":"Nathaniel Soon","email":"nat@mapsww-asia.com"}]"#,
+        )
+        .expect("identities");
+
+        let by_email = sender_from_explicit(&identities, "NAT@MAPSWW-ASIA.COM").expect("by email");
+        assert_eq!(by_email.identity_id, "i2");
+
+        let by_id = sender_from_explicit(&identities, "i1").expect("by id");
+        assert_eq!(by_id.identity_id, "i1");
+
+        let err = sender_from_explicit(&identities, "wrong@example.com").expect_err("unknown");
+        let msg = err.to_string();
+        assert!(msg.contains("nat@mapsww-asia.com"), "{msg}");
+        assert!(msg.contains("nat@mailtest.binadasar.com"), "{msg}");
     }
 
     #[test]

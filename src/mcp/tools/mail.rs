@@ -2,12 +2,13 @@ use crate::jmap::attachment::{
     DEFAULT_MAX_ATTACHMENT_BYTES, DownloadMode, HARD_MAX_ATTACHMENT_BYTES, build_download_result,
 };
 use crate::jmap::mail::{
-    ComposeEmail, DEFAULT_MAX_TOTAL_BODY_CHARS, GetEmailOptions, HydrateOptions, MAX_BATCH_IDS,
-    SearchFilters,
+    ComposeAttachment, ComposeEmail, DEFAULT_MAX_TOTAL_BODY_CHARS, GetEmailOptions, HydrateOptions,
+    MAX_BATCH_IDS, SearchFilters,
 };
 use crate::jmap::thread::{self, ThreadOptions};
 use crate::mcp::StalwartMcp;
 use crate::mcp::authz::Transport;
+use base64::Engine;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{ErrorData, tool, tool_router};
@@ -240,20 +241,43 @@ pub struct MoveArgs {
     pub folder: String,
 }
 
+/// Attachment to upload and include on a draft or outgoing email.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AttachmentInput {
+    /// Local file path to attach (stdio transport only; refused over HTTP)
+    pub file_path: Option<String>,
+    /// Base64-encoded attachment bytes (works on both stdio and HTTP)
+    pub base64: Option<String>,
+    /// Filename to display to recipients (defaults to the basename of file_path; required for base64)
+    pub name: Option<String>,
+    /// MIME content type (optional; inferred from filename extension or defaults to application/octet-stream)
+    pub content_type: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DraftArgs {
     /// Account name to use. Omit for the default account.
     pub account: Option<String>,
+    /// Explicit sending identity email or ID (e.g. "nat@mapsww-asia.com"). Fails loudly if unknown. When omitted on a reply, matches the identity the original message was sent to, else account default_from.
+    pub from: Option<String>,
     /// Recipient email addresses
     pub to: Vec<String>,
     /// Email subject
     pub subject: String,
     /// Plain text email body
     pub body: String,
+    /// Optional HTML email body (sent alongside plain text as multipart/alternative)
+    pub html_body: Option<String>,
     /// CC email addresses
     #[serde(default)]
     pub cc: Vec<String>,
-    /// Email ID to reply to (sets In-Reply-To header for threading)
+    /// BCC email addresses
+    #[serde(default)]
+    pub bcc: Vec<String>,
+    /// Files to upload and attach (use file_path on stdio, or base64 + name)
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
+    /// Email ID to reply to (sets In-Reply-To and preserves the full References chain)
     pub reply_to_id: Option<String>,
 }
 
@@ -261,17 +285,37 @@ pub struct DraftArgs {
 pub struct SendArgs {
     /// Account name to use. Omit for the default account.
     pub account: Option<String>,
+    /// Explicit sending identity email or ID (e.g. "nat@mapsww-asia.com"). Fails loudly if unknown. When omitted on a reply, matches the identity the original message was sent to, else account default_from.
+    pub from: Option<String>,
     /// Recipient email addresses
     pub to: Vec<String>,
     /// Email subject
     pub subject: String,
     /// Plain text email body
     pub body: String,
+    /// Optional HTML email body (sent alongside plain text as multipart/alternative)
+    pub html_body: Option<String>,
     /// CC email addresses
     #[serde(default)]
     pub cc: Vec<String>,
-    /// Email ID to reply to (sets In-Reply-To header for threading)
+    /// BCC email addresses
+    #[serde(default)]
+    pub bcc: Vec<String>,
+    /// Files to upload and attach (use file_path on stdio, or base64 + name)
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
+    /// Email ID to reply to (sets In-Reply-To and preserves the full References chain)
     pub reply_to_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendDraftArgs {
+    /// Account name to use. Omit for the default account.
+    pub account: Option<String>,
+    /// Email ID of an existing draft (must carry the $draft keyword)
+    pub id: String,
+    /// Optional explicit sending identity email or ID (defaults to the draft's From address)
+    pub from: Option<String>,
 }
 
 fn validate_timestamps(after: Option<i64>, before: Option<i64>) -> Result<(), ErrorData> {
@@ -296,6 +340,135 @@ fn validate_recipients(addrs: &[String]) -> Result<(), ErrorData> {
         }
     }
     Ok(())
+}
+
+fn infer_content_type(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("doc") => "application/msword",
+        Some("csv") => "text/csv",
+        Some("txt") => "text/plain",
+        Some("html") | Some("htm") => "text/html",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("zip") => "application/zip",
+        Some("eml") => "message/rfc822",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn upload_compose_attachments(
+    client: &crate::jmap::JmapClient,
+    inputs: &[AttachmentInput],
+    is_http: bool,
+) -> Result<Vec<ComposeAttachment>, ErrorData> {
+    let mut uploaded = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let (bytes, name) = match (&input.file_path, &input.base64) {
+            (Some(_), Some(_)) => {
+                return Err(ErrorData::invalid_params(
+                    "Attachment must set either 'file_path' or 'base64', not both",
+                    None,
+                ));
+            }
+            (None, None) => {
+                return Err(ErrorData::invalid_params(
+                    "Attachment must set either 'file_path' or 'base64'",
+                    None,
+                ));
+            }
+            (Some(path_str), None) => {
+                if is_http {
+                    return Err(ErrorData::invalid_request(
+                        "file_path attachments are disabled over HTTP transport; use 'base64'",
+                        None,
+                    ));
+                }
+                let path = Path::new(path_str);
+                let meta = std::fs::metadata(path).map_err(|e| {
+                    ErrorData::invalid_params(
+                        format!("Cannot read attachment '{path_str}': {e}"),
+                        None,
+                    )
+                })?;
+                if meta.len() as usize > DEFAULT_MAX_ATTACHMENT_BYTES {
+                    return Err(ErrorData::invalid_params(
+                        format!(
+                            "Attachment '{path_str}' exceeds {DEFAULT_MAX_ATTACHMENT_BYTES} bytes"
+                        ),
+                        None,
+                    ));
+                }
+                let bytes = std::fs::read(path).map_err(|e| {
+                    ErrorData::invalid_params(
+                        format!("Cannot read attachment '{path_str}': {e}"),
+                        None,
+                    )
+                })?;
+                let name = input
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .or_else(|| {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "attachment".to_string());
+                (bytes, name)
+            }
+            (None, Some(b64)) => {
+                let name = input
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params(
+                            "Attachment 'name' is required when using 'base64'",
+                            None,
+                        )
+                    })?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| {
+                        ErrorData::invalid_params(format!("Invalid base64 attachment: {e}"), None)
+                    })?;
+                if bytes.len() > DEFAULT_MAX_ATTACHMENT_BYTES {
+                    return Err(ErrorData::invalid_params(
+                        format!("Attachment '{name}' exceeds {DEFAULT_MAX_ATTACHMENT_BYTES} bytes"),
+                        None,
+                    ));
+                }
+                (bytes, name)
+            }
+        };
+        let content_type = input
+            .content_type
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| infer_content_type(&name).to_string());
+        let blob_id = client
+            .upload_attachment_blob(bytes, &content_type)
+            .await
+            .map_err(ErrorData::from)?;
+        uploaded.push(ComposeAttachment {
+            blob_id,
+            name,
+            content_type,
+        });
+    }
+    Ok(uploaded)
 }
 
 #[tool_router]
@@ -757,7 +930,9 @@ impl StalwartMcp {
         ))]))
     }
 
-    #[tool(description = "Save a draft email in the Drafts folder. Returns the draft email ID.")]
+    #[tool(
+        description = "Save a draft email in the Drafts folder (supports explicit 'from' identity, CC/BCC, optional HTML body, file/base64 attachments, and full References reply threading). Returns the draft email ID."
+    )]
     pub async fn mail_draft(
         &self,
         Parameters(args): Parameters<DraftArgs>,
@@ -766,34 +941,56 @@ impl StalwartMcp {
         tracing::info!(event = "mail_draft", account = ?args.account, to = ?args.to, subject = %args.subject, "Tool called");
         validate_recipients(&args.to)?;
         validate_recipients(&args.cc)?;
+        validate_recipients(&args.bcc)?;
 
         let client = self
             .accounts
             .get(args.account.as_deref())
             .map_err(ErrorData::from)?;
 
-        let from = client.username().to_string();
-
-        // Get threading headers if replying
-        let (in_reply_to, references) = if let Some(ref reply_id) = args.reply_to_id {
-            let msg_id = client
-                .get_message_id(reply_id)
+        let reply = if let Some(ref reply_id) = args.reply_to_id {
+            client
+                .get_reply_headers(reply_id)
                 .await
-                .map_err(ErrorData::from)?;
-            (msg_id.clone(), msg_id)
+                .map_err(ErrorData::from)?
         } else {
-            (None, None)
+            Default::default()
         };
+
+        let (from, from_explicit) = if let Some(ref explicit) = args.from {
+            (explicit.clone(), true)
+        } else if let Some(matched) = client
+            .match_identity_email(&reply.recipient_addresses)
+            .await
+            .map_err(ErrorData::from)?
+        {
+            (matched, false)
+        } else if let Some(default_from) = client.default_from() {
+            (default_from.to_string(), false)
+        } else {
+            (client.username().to_string(), false)
+        };
+
+        let attachments = upload_compose_attachments(
+            client,
+            &args.attachments,
+            self.transport() == Transport::Http,
+        )
+        .await?;
 
         let draft_id = client
             .create_draft(&ComposeEmail {
                 from: &from,
+                from_explicit,
                 to: &args.to,
                 cc: &args.cc,
+                bcc: &args.bcc,
                 subject: &args.subject,
                 body: &args.body,
-                in_reply_to: in_reply_to.as_deref(),
-                references: references.as_deref(),
+                html_body: args.html_body.as_deref(),
+                attachments: &attachments,
+                in_reply_to: reply.in_reply_to.as_deref(),
+                references: &reply.references,
             })
             .await
             .map_err(ErrorData::from)?;
@@ -804,7 +1001,7 @@ impl StalwartMcp {
     }
 
     #[tool(
-        description = "Send an email. Requires 'send' capability to be enabled in server config."
+        description = "Send an email (supports explicit 'from' identity, CC/BCC, optional HTML body, file/base64 attachments, and full References reply threading). Requires 'capabilities.send = true' in server config."
     )]
     pub async fn mail_send(
         &self,
@@ -821,6 +1018,7 @@ impl StalwartMcp {
 
         validate_recipients(&args.to)?;
         validate_recipients(&args.cc)?;
+        validate_recipients(&args.bcc)?;
 
         tracing::info!(event = "mail_send", account = ?args.account, to = ?args.to, subject = %args.subject, "Sending email");
 
@@ -829,33 +1027,94 @@ impl StalwartMcp {
             .get(args.account.as_deref())
             .map_err(ErrorData::from)?;
 
-        let from = client.username().to_string();
-
-        let (in_reply_to, references) = if let Some(ref reply_id) = args.reply_to_id {
-            let msg_id = client
-                .get_message_id(reply_id)
+        let reply = if let Some(ref reply_id) = args.reply_to_id {
+            client
+                .get_reply_headers(reply_id)
                 .await
-                .map_err(ErrorData::from)?;
-            (msg_id.clone(), msg_id)
+                .map_err(ErrorData::from)?
         } else {
-            (None, None)
+            Default::default()
         };
+
+        let (from, from_explicit) = if let Some(ref explicit) = args.from {
+            (explicit.clone(), true)
+        } else if let Some(matched) = client
+            .match_identity_email(&reply.recipient_addresses)
+            .await
+            .map_err(ErrorData::from)?
+        {
+            (matched, false)
+        } else if let Some(default_from) = client.default_from() {
+            (default_from.to_string(), false)
+        } else {
+            (client.username().to_string(), false)
+        };
+
+        let attachments = upload_compose_attachments(
+            client,
+            &args.attachments,
+            self.transport() == Transport::Http,
+        )
+        .await?;
 
         let email_id = client
             .send_email(&ComposeEmail {
                 from: &from,
+                from_explicit,
                 to: &args.to,
                 cc: &args.cc,
+                bcc: &args.bcc,
                 subject: &args.subject,
                 body: &args.body,
-                in_reply_to: in_reply_to.as_deref(),
-                references: references.as_deref(),
+                html_body: args.html_body.as_deref(),
+                attachments: &attachments,
+                in_reply_to: reply.in_reply_to.as_deref(),
+                references: &reply.references,
             })
             .await
             .map_err(ErrorData::from)?;
 
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Email sent successfully (ID: {email_id})"
+        ))]))
+    }
+
+    #[tool(
+        description = "Send an existing draft email by ID, atomically moving it from Drafts to Sent and clearing the $draft keyword. Verifies the email is actually a draft before sending. Requires 'capabilities.send = true' in server config."
+    )]
+    pub async fn mail_send_draft(
+        &self,
+        Parameters(args): Parameters<SendDraftArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.rate_limiters.check("mail_send_draft")?;
+
+        if !self.capabilities.send {
+            return Err(ErrorData::invalid_request(
+                "Sending emails is disabled. Enable 'capabilities.send = true' in config.",
+                None,
+            ));
+        }
+
+        tracing::info!(
+            event = "mail_send_draft",
+            account = ?args.account,
+            id = %args.id,
+            "Sending existing draft"
+        );
+
+        let client = self
+            .accounts
+            .get(args.account.as_deref())
+            .map_err(ErrorData::from)?;
+
+        let submission_id = client
+            .send_draft(&args.id, args.from.as_deref())
+            .await
+            .map_err(ErrorData::from)?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Draft {} sent successfully (submission ID: {submission_id})",
+            args.id
         ))]))
     }
 

@@ -43,6 +43,7 @@ fn test_config() -> Option<AccountConfig> {
         username,
         password_env: Some("STALWART_PASSWORD".to_string()),
         password_command: None,
+        default_from: None,
     })
 }
 

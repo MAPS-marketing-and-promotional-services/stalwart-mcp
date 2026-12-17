@@ -30,6 +30,7 @@ pub struct JmapClient {
     api_http: reqwest::Client,
     account_id: String,
     username: String,
+    default_from: Option<String>,
 }
 
 /// A copy of jmap-client's default headers with the Authorization value marked
@@ -97,6 +98,7 @@ impl JmapClient {
             api_http,
             account_id,
             username,
+            default_from: config.default_from.clone(),
         })
     }
 
@@ -106,6 +108,10 @@ impl JmapClient {
 
     pub fn username(&self) -> &str {
         &self.username
+    }
+
+    pub fn default_from(&self) -> Option<&str> {
+        self.default_from.as_deref()
     }
 
     pub fn download_url_template(&self) -> String {
