@@ -1,4 +1,5 @@
 pub mod account;
+pub mod attachment;
 pub mod contacts;
 pub mod mail;
 pub mod masked_email;
@@ -105,6 +106,14 @@ impl JmapClient {
 
     pub fn username(&self) -> &str {
         &self.username
+    }
+
+    pub fn download_url_template(&self) -> String {
+        self.client.session().download_url().to_string()
+    }
+
+    pub fn upload_url_template(&self) -> String {
+        self.client.session().upload_url().to_string()
     }
 
     /// Build a Stalwart spam-filter client that shares this account's JMAP

@@ -1,14 +1,19 @@
+use crate::jmap::attachment::{
+    DEFAULT_MAX_ATTACHMENT_BYTES, DownloadMode, HARD_MAX_ATTACHMENT_BYTES, build_download_result,
+};
 use crate::jmap::mail::{
     ComposeEmail, DEFAULT_MAX_TOTAL_BODY_CHARS, GetEmailOptions, HydrateOptions, MAX_BATCH_IDS,
     SearchFilters,
 };
 use crate::jmap::thread::{self, ThreadOptions};
 use crate::mcp::StalwartMcp;
+use crate::mcp::authz::Transport;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{ErrorData, tool, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::path::Path;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListFoldersArgs {
@@ -137,6 +142,24 @@ pub struct GetEmailArgs {
     pub max_body_chars: Option<usize>,
     /// Expand attached message/rfc822 emails one level to list their nested attachments (default: true)
     pub expand_attached_emails: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DownloadAttachmentArgs {
+    /// Account name to use. Omit for the default account.
+    pub account: Option<String>,
+    /// ID of the email that owns the attachment (verified server-side, including one-level forwarded message/rfc822 emails)
+    pub email_id: String,
+    /// Attachment blob_id from mail_get / mail_get_thread / mail_get_batch (provide blob_id or part_id)
+    pub blob_id: Option<String>,
+    /// Attachment part_id (alternative to blob_id when unambiguous)
+    pub part_id: Option<String>,
+    /// Output mode: 'file' (default on stdio; saves to local cache/save_dir and returns path + sha256), 'text' (UTF-8 up to 256 KB), or 'base64' (up to 512 KB; default on HTTP). 'file' is refused over HTTP transport.
+    pub mode: Option<String>,
+    /// Optional local directory to write the downloaded file into (stdio transport only; filename is collision-safe '<part_id>-<name>')
+    pub save_dir: Option<String>,
+    /// Maximum attachment size in bytes (default: 50 MB, hard cap: 100 MB)
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -544,6 +567,88 @@ impl StalwartMcp {
             .map_err(ErrorData::from)?;
 
         let json = serde_json::to_string_pretty(&email)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        description = "Download an email attachment by email_id and blob_id (or part_id). Verifies ownership against the email (including one-level forwarded message/rfc822 attachments). On stdio, defaults to mode 'file', writing a collision-safe file ('<part_id>-<name>') and returning {path, name, content_type, size, sha256} so coding agents can inspect PDFs/Excel/images without bloating context. Over HTTP transport, 'file' mode and 'save_dir' are refused; use 'text' (<=256 KB) or 'base64' (<=512 KB)."
+    )]
+    pub async fn mail_download_attachment(
+        &self,
+        Parameters(args): Parameters<DownloadAttachmentArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.rate_limiters.check("mail_download_attachment")?;
+        if args.blob_id.is_none() && args.part_id.is_none() {
+            return Err(ErrorData::invalid_params(
+                "Provide either 'blob_id' or 'part_id'",
+                None,
+            ));
+        }
+
+        let is_http = self.transport() == Transport::Http;
+        let mode = DownloadMode::parse(args.mode.as_deref(), is_http).map_err(ErrorData::from)?;
+        if is_http && (mode == DownloadMode::File || args.save_dir.is_some()) {
+            return Err(ErrorData::invalid_request(
+                "File download mode and save_dir are disabled over HTTP transport; use mode 'text' or 'base64'",
+                None,
+            ));
+        }
+
+        let max_bytes = args
+            .max_bytes
+            .unwrap_or(DEFAULT_MAX_ATTACHMENT_BYTES)
+            .min(HARD_MAX_ATTACHMENT_BYTES);
+
+        tracing::info!(
+            event = "mail_download_attachment",
+            account = ?args.account,
+            email_id = %args.email_id,
+            blob_id = ?args.blob_id,
+            part_id = ?args.part_id,
+            mode = ?mode,
+            "Tool called"
+        );
+
+        let client = self
+            .accounts
+            .get(args.account.as_deref())
+            .map_err(ErrorData::from)?;
+
+        let att = client
+            .resolve_email_attachment(
+                &args.email_id,
+                args.blob_id.as_deref(),
+                args.part_id.as_deref(),
+            )
+            .await
+            .map_err(ErrorData::from)?;
+
+        let blob_id = att
+            .blob_id
+            .clone()
+            .ok_or_else(|| ErrorData::internal_error("Attachment has no blob_id", None))?;
+
+        let bytes = client
+            .download_attachment_bytes(&att, max_bytes)
+            .await
+            .map_err(ErrorData::from)?;
+
+        let account_label = args.account.as_deref().unwrap_or("default");
+        let save_dir = args.save_dir.as_deref().map(Path::new);
+        let result = build_download_result(
+            &att,
+            &blob_id,
+            &bytes,
+            mode,
+            account_label,
+            &args.email_id,
+            save_dir,
+        )
+        .map_err(ErrorData::from)?;
+
+        let json = serde_json::to_string_pretty(&result)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
