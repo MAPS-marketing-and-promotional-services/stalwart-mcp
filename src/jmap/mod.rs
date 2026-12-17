@@ -1,6 +1,7 @@
 pub mod account;
 pub mod attachment;
 pub mod contacts;
+pub mod folder;
 pub mod mail;
 pub mod masked_email;
 pub mod raw;
