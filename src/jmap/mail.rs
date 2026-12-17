@@ -1,7 +1,7 @@
 use crate::error::AppError;
 use crate::jmap::JmapClient;
 use crate::jmap::raw::parse_args;
-use crate::jmap::text::{html_to_text, truncate_chars};
+use crate::jmap::text::{html_to_text, strip_quoted_reply, truncate_chars};
 use base64::Engine;
 use jmap_client::core::query::Filter;
 use jmap_client::core::response::{
@@ -237,17 +237,81 @@ pub(crate) fn normalize_sha256_digest(raw: &str) -> Option<String> {
     Some(hex)
 }
 
+/// Default aggregate body character budget for thread and batch hydration.
+pub const DEFAULT_MAX_TOTAL_BODY_CHARS: usize = 60_000;
+/// Maximum email IDs accepted in a single `mail_get_batch` call.
+pub const MAX_BATCH_IDS: usize = 100;
+/// Maximum object IDs per single JMAP `Email/get` call (Stalwart default `maxObjectsInGet` / `maxObjectsInSet`).
+pub const JMAP_MAX_OBJECTS: usize = 500;
+
 #[derive(Debug, Default)]
 pub struct SearchFilters<'a> {
     pub text: Option<&'a str>,
+    pub body: Option<&'a str>,
     pub from: Option<&'a str>,
     pub to: Option<&'a str>,
+    pub cc: Option<&'a str>,
+    pub bcc: Option<&'a str>,
     pub subject: Option<&'a str>,
     pub mailbox_id: Option<&'a str>,
     pub after: Option<i64>,
     pub before: Option<i64>,
     pub has_attachment: Option<bool>,
     pub limit: usize,
+    pub offset: Option<i32>,
+    pub collapse_threads: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchResult<T> {
+    pub total: Option<usize>,
+    pub position: usize,
+    pub has_more: bool,
+    pub emails: Vec<T>,
+}
+
+/// Options for batch/thread hydration of multiple emails.
+#[derive(Debug, Clone)]
+pub struct HydrateOptions {
+    pub include_attachments: bool,
+    pub include_inline_attachments: bool,
+    pub include_bodies: bool,
+    pub strip_quoted: bool,
+    pub max_body_chars: Option<usize>,
+    pub max_total_chars: usize,
+}
+
+impl Default for HydrateOptions {
+    fn default() -> Self {
+        Self {
+            include_attachments: true,
+            include_inline_attachments: false,
+            include_bodies: false,
+            strip_quoted: true,
+            max_body_chars: None,
+            max_total_chars: DEFAULT_MAX_TOTAL_BODY_CHARS,
+        }
+    }
+}
+
+/// One hydrated message inside a thread view or batch fetch.
+#[derive(Debug, Serialize)]
+pub struct HydratedMessage {
+    #[serde(flatten)]
+    pub summary: EmailSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_body: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub body_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<AttachmentInfo>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchEmailResult {
+    pub emails: Vec<HydratedMessage>,
+    pub not_found: Vec<String>,
+    pub truncated_count: usize,
 }
 
 #[derive(Debug, Default)]
@@ -382,14 +446,20 @@ impl JmapClient {
     pub async fn search_emails(
         &self,
         search: &SearchFilters<'_>,
-    ) -> Result<Vec<EmailSummary>, AppError> {
+    ) -> Result<SearchResult<EmailSummary>, AppError> {
         let mut request = self.client.build();
 
         let q = request
             .query_email()
             .account_id(&self.account_id)
             .sort([email::query::Comparator::received_at().descending()])
+            .calculate_total(true)
             .limit(search.limit);
+        q.arguments().collapse_threads(search.collapse_threads);
+
+        if let Some(pos) = search.offset {
+            q.position(pos);
+        }
 
         if let Some(filter) = build_search_filter(search) {
             q.filter(filter);
@@ -400,16 +470,23 @@ impl JmapClient {
             .await
             .map_err(|e| AppError::JmapRequest(e.to_string()))?;
 
-        let ids: Vec<&str> = query_response.ids().iter().map(|s| s.as_str()).collect();
+        let total = query_response.total();
+        let position = usize::try_from(query_response.position()).unwrap_or(0);
+        let ids: Vec<String> = query_response.ids().to_vec();
         if ids.is_empty() {
-            return Ok(vec![]);
+            return Ok(SearchResult {
+                total,
+                position,
+                has_more: false,
+                emails: vec![],
+            });
         }
 
         let mut request = self.client.build();
         request
             .get_email()
             .account_id(&self.account_id)
-            .ids(ids.iter().copied())
+            .ids(ids.iter().map(String::as_str))
             .properties([
                 email::Property::Id,
                 email::Property::ThreadId,
@@ -429,9 +506,25 @@ impl JmapClient {
             .await
             .map_err(|e| AppError::JmapRequest(e.to_string()))?;
 
-        let emails = response.list().iter().map(email_to_summary).collect();
+        let mut by_id: HashMap<String, EmailSummary> = response
+            .list()
+            .iter()
+            .map(|e| {
+                let s = email_to_summary(e);
+                (s.id.clone(), s)
+            })
+            .collect();
+        let emails: Vec<EmailSummary> = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+        let has_more = total.map_or(emails.len() == search.limit, |t| {
+            position.saturating_add(emails.len()) < t
+        });
 
-        Ok(emails)
+        Ok(SearchResult {
+            total,
+            position,
+            has_more,
+            emails,
+        })
     }
 
     /// [`Self::search_emails`], then `SearchSnippet/get` (RFC 8621 section 5)
@@ -440,20 +533,25 @@ impl JmapClient {
     pub async fn search_emails_with_snippets(
         &self,
         search: &SearchFilters<'_>,
-    ) -> Result<Vec<SnippetEmail>, AppError> {
-        let emails = self.search_emails(search).await?;
-        if emails.is_empty() {
-            return Ok(Vec::new());
+    ) -> Result<SearchResult<SnippetEmail>, AppError> {
+        let result = self.search_emails(search).await?;
+        if result.emails.is_empty() {
+            return Ok(SearchResult {
+                total: result.total,
+                position: result.position,
+                has_more: result.has_more,
+                emails: Vec::new(),
+            });
         }
         let mut request = self.client.build();
         let snippet_request = request
             .get_search_snippet()
-            .email_ids(emails.iter().map(|e| e.id.as_str()));
-        // Stalwart 1.1.1 only reads text, subject and body conditions for
-        // snippets (crates/jmap/src/email/snippet.rs); other conditions
-        // (sender, mailbox, dates) select emails but have nothing to highlight.
+            .email_ids(result.emails.iter().map(|e| e.id.as_str()));
+        // Stalwart only reads text, subject and body conditions for snippets;
+        // other conditions select emails but have nothing to highlight.
         let highlight = SearchFilters {
             text: search.text,
+            body: search.body,
             subject: search.subject,
             ..Default::default()
         };
@@ -464,7 +562,129 @@ impl JmapClient {
             .send_get_search_snippet()
             .await
             .map_err(|e| AppError::JmapRequest(e.to_string()))?;
-        Ok(attach_snippets(emails, response.list()))
+        let emails = attach_snippets(result.emails, response.list(), search.text.is_some());
+        Ok(SearchResult {
+            total: result.total,
+            position: result.position,
+            has_more: result.has_more,
+            emails,
+        })
+    }
+
+    /// Fetch and hydrate a batch of emails by ID in caller order, respecting
+    /// JMAP's object cap and an aggregate body character budget.
+    pub async fn get_emails_batch(
+        &self,
+        ids: &[String],
+        opts: &HydrateOptions,
+    ) -> Result<BatchEmailResult, AppError> {
+        let mut by_id: HashMap<String, HydratedMessage> = HashMap::new();
+        let mut not_found: Vec<String> = Vec::new();
+        let mut all_blob_ids: Vec<String> = Vec::new();
+
+        for chunk in ids.chunks(JMAP_MAX_OBJECTS) {
+            let mut props = vec![
+                email::Property::Id,
+                email::Property::ThreadId,
+                email::Property::Subject,
+                email::Property::From,
+                email::Property::To,
+                email::Property::Cc,
+                email::Property::ReceivedAt,
+                email::Property::Keywords,
+                email::Property::HasAttachment,
+                email::Property::MailboxIds,
+                email::Property::Preview,
+            ];
+            if opts.include_attachments {
+                props.push(email::Property::Attachments);
+            }
+            if opts.include_bodies {
+                props.push(email::Property::BodyValues);
+                props.push(email::Property::TextBody);
+                props.push(email::Property::HtmlBody);
+            }
+
+            let mut request = self.client.build();
+            let get = request
+                .get_email()
+                .account_id(&self.account_id)
+                .ids(chunk.iter().map(String::as_str))
+                .properties(props);
+            if opts.include_bodies {
+                get.arguments().fetch_all_body_values(true);
+            }
+
+            let response = request
+                .send_get_email()
+                .await
+                .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+
+            not_found.extend(response.not_found().iter().cloned());
+
+            for e in response.list() {
+                let summary = email_to_summary(e);
+                let id = summary.id.clone();
+                let attachments = if opts.include_attachments {
+                    let mut list = extract_attachments(e);
+                    if !opts.include_inline_attachments {
+                        list.retain(|a| !a.is_inline);
+                    }
+                    for a in &list {
+                        if let Some(ref bid) = a.blob_id {
+                            all_blob_ids.push(bid.clone());
+                        }
+                    }
+                    Some(list)
+                } else {
+                    None
+                };
+                let text_body = if opts.include_bodies {
+                    let (mut text, _) = extract_clean_text_body(e);
+                    if opts.strip_quoted {
+                        text = text.map(|t| strip_quoted_reply(&t));
+                    }
+                    text
+                } else {
+                    None
+                };
+                by_id.insert(
+                    id,
+                    HydratedMessage {
+                        summary,
+                        text_body,
+                        body_truncated: false,
+                        attachments,
+                    },
+                );
+            }
+        }
+
+        if opts.include_attachments && !all_blob_ids.is_empty() {
+            let digests = self.blob_digests_sha256(&all_blob_ids).await;
+            for msg in by_id.values_mut() {
+                if let Some(ref mut list) = msg.attachments {
+                    for att in list {
+                        if let Some(ref bid) = att.blob_id
+                            && let Some(hash) = digests.get(bid)
+                        {
+                            att.sha256 = Some(hash.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ordered: Vec<HydratedMessage> =
+            ids.iter().filter_map(|id| by_id.remove(id)).collect();
+        let truncated_count =
+            apply_body_budget(&mut ordered, opts.max_body_chars, opts.max_total_chars);
+
+        Ok(BatchEmailResult {
+            emails: ordered,
+            not_found,
+            truncated_count,
+        })
     }
 
     /// Set or unset a keyword on an email
@@ -1116,11 +1336,20 @@ fn build_search_filter(search: &SearchFilters<'_>) -> Option<Filter<email::query
     if let Some(text) = search.text {
         filters.push(email::query::Filter::text(text));
     }
+    if let Some(body) = search.body {
+        filters.push(email::query::Filter::body(body));
+    }
     if let Some(from) = search.from {
         filters.push(email::query::Filter::from(from));
     }
     if let Some(to) = search.to {
         filters.push(email::query::Filter::to(to));
+    }
+    if let Some(cc) = search.cc {
+        filters.push(email::query::Filter::cc(cc));
+    }
+    if let Some(bcc) = search.bcc {
+        filters.push(email::query::Filter::bcc(bcc));
     }
     if let Some(subject) = search.subject {
         filters.push(email::query::Filter::subject(subject));
@@ -1144,6 +1373,36 @@ fn build_search_filter(search: &SearchFilters<'_>) -> Option<Filter<email::query
     }
 }
 
+/// Apply per-message and aggregate character budgets to hydrated messages.
+/// Returns the number of messages whose `text_body` was truncated.
+pub(crate) fn apply_body_budget(
+    messages: &mut [HydratedMessage],
+    max_body_chars: Option<usize>,
+    max_total_chars: usize,
+) -> usize {
+    let mut remaining = max_total_chars;
+    let mut truncated_count = 0usize;
+
+    for msg in messages.iter_mut() {
+        let Some(ref text) = msg.text_body else {
+            continue;
+        };
+        let cap = match max_body_chars {
+            Some(per_msg) => per_msg.min(remaining),
+            None => remaining,
+        };
+        let (cut, truncated) = truncate_chars(text, cap);
+        let used = cut.chars().count();
+        remaining = remaining.saturating_sub(used);
+        msg.text_body = Some(cut);
+        msg.body_truncated = truncated;
+        if truncated {
+            truncated_count += 1;
+        }
+    }
+    truncated_count
+}
+
 /// Highlighted excerpts of one search result; `<mark>` tags kept as returned.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Snippet {
@@ -1157,10 +1416,16 @@ pub struct SnippetEmail {
     #[serde(flatten)]
     pub email: EmailSummary,
     pub snippet: Option<Snippet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet_note: Option<String>,
 }
 
 /// Pair each email with the snippet of the same id, keeping the email order.
-fn attach_snippets(emails: Vec<EmailSummary>, snippets: &[SearchSnippet]) -> Vec<SnippetEmail> {
+fn attach_snippets(
+    emails: Vec<EmailSummary>,
+    snippets: &[SearchSnippet],
+    has_text_query: bool,
+) -> Vec<SnippetEmail> {
     emails
         .into_iter()
         .map(|email| {
@@ -1171,7 +1436,20 @@ fn attach_snippets(emails: Vec<EmailSummary>, snippets: &[SearchSnippet]) -> Vec
                     subject: s.subject().map(str::to_string),
                     preview: s.preview().map(str::to_string),
                 });
-            SnippetEmail { email, snippet }
+            let snippet_note = if has_text_query
+                && snippet
+                    .as_ref()
+                    .is_some_and(|s| s.subject.is_none() && s.preview.is_none())
+            {
+                Some("Matched outside subject/preview (likely inside an attachment)".to_string())
+            } else {
+                None
+            };
+            SnippetEmail {
+                email,
+                snippet,
+                snippet_note,
+            }
         })
         .collect()
 }
@@ -1708,6 +1986,7 @@ mod snippet_tests {
         let out = attach_snippets(
             vec![summary("m1"), summary("m2"), summary("m3")],
             &snippets(),
+            true,
         );
         assert_eq!(
             out[0].snippet,
@@ -1716,7 +1995,9 @@ mod snippet_tests {
                 preview: Some("Lunch <mark>plans</mark>".into()),
             })
         );
+        assert!(out[0].snippet_note.is_none());
         assert_eq!(out[1].snippet, None, "no snippet returned for m2");
+        assert!(out[1].snippet_note.is_none());
         assert_eq!(
             out[2].snippet,
             Some(Snippet {
@@ -1724,13 +2005,19 @@ mod snippet_tests {
                 preview: None
             })
         );
+        assert!(
+            out[2]
+                .snippet_note
+                .as_deref()
+                .is_some_and(|n| n.contains("attachment"))
+        );
         let ids: Vec<&str> = out.iter().map(|e| e.email.id.as_str()).collect();
         assert_eq!(ids, ["m1", "m2", "m3"]);
     }
 
     #[test]
     fn snippet_result_flattens_the_summary() {
-        let out = attach_snippets(vec![summary("m1")], &snippets());
+        let out = attach_snippets(vec![summary("m1")], &snippets(), true);
         let value = serde_json::to_value(&out).expect("json");
         assert_eq!(value[0]["id"], "m1");
         assert_eq!(value[0]["subject"], "Plans");
@@ -2076,5 +2363,55 @@ mod enrichment_tests {
         assert!(detail.attachments[0].is_inline);
         assert!(!detail.attachments[1].is_inline);
         assert_eq!(detail.attachments[1].blob_id.as_deref(), Some("b-pdf"));
+    }
+
+    #[test]
+    fn body_budget_caps_per_message_and_total_characters() {
+        let mut msgs = vec![
+            HydratedMessage {
+                summary: EmailSummary {
+                    id: "m1".into(),
+                    thread_id: None,
+                    subject: None,
+                    from: vec![],
+                    to: vec![],
+                    cc: vec![],
+                    received_at: None,
+                    is_unread: false,
+                    is_flagged: false,
+                    has_attachment: false,
+                    mailbox_ids: vec![],
+                    preview: None,
+                },
+                text_body: Some("abcdefghij".into()),
+                body_truncated: false,
+                attachments: None,
+            },
+            HydratedMessage {
+                summary: EmailSummary {
+                    id: "m2".into(),
+                    thread_id: None,
+                    subject: None,
+                    from: vec![],
+                    to: vec![],
+                    cc: vec![],
+                    received_at: None,
+                    is_unread: false,
+                    is_flagged: false,
+                    has_attachment: false,
+                    mailbox_ids: vec![],
+                    preview: None,
+                },
+                text_body: Some("0123456789".into()),
+                body_truncated: false,
+                attachments: None,
+            },
+        ];
+        let truncated = apply_body_budget(&mut msgs, Some(8), 10);
+        assert_eq!(truncated, 2);
+        assert_eq!(msgs[0].text_body.as_deref(), Some("abcdefgh"));
+        assert!(msgs[0].body_truncated);
+        assert_eq!(msgs[1].text_body.as_deref(), Some("01"));
+        assert!(msgs[1].body_truncated);
     }
 }

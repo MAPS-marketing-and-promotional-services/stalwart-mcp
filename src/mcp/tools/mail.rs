@@ -1,5 +1,8 @@
-use crate::jmap::mail::{ComposeEmail, GetEmailOptions, SearchFilters};
-use crate::jmap::thread;
+use crate::jmap::mail::{
+    ComposeEmail, DEFAULT_MAX_TOTAL_BODY_CHARS, GetEmailOptions, HydrateOptions, MAX_BATCH_IDS,
+    SearchFilters,
+};
+use crate::jmap::thread::{self, ThreadOptions};
 use crate::mcp::StalwartMcp;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -36,12 +39,18 @@ pub struct ListRecentArgs {
 pub struct SearchArgs {
     /// Account name to use. Omit for the default account.
     pub account: Option<String>,
-    /// Full-text search query (uses Stalwart's Meilisearch FTS)
+    /// Full-text search query across subject, body, and attachment text (Stalwart FTS matches whole words; use wildcards like '6136*' or suffix variants like '6136A' for job codes)
     pub query: Option<String>,
+    /// Filter by email body text only (excludes attachment text, unlike 'query')
+    pub body: Option<String>,
     /// Filter by sender name or email address
     pub from: Option<String>,
-    /// Filter by recipient name or email address
+    /// Filter by To recipient name or email address
     pub to: Option<String>,
+    /// Filter by CC recipient name or email address
+    pub cc: Option<String>,
+    /// Filter by BCC recipient name or email address
+    pub bcc: Option<String>,
     /// Filter by subject line
     pub subject: Option<String>,
     /// Restrict search to this mailbox name or ID
@@ -54,6 +63,11 @@ pub struct SearchArgs {
     pub has_attachment: Option<bool>,
     /// Maximum number of results (default: 20, max: 100)
     pub limit: Option<usize>,
+    /// 0-based pagination offset into the search results
+    pub offset: Option<i32>,
+    /// Return at most one message per conversation thread (default: false; leave false when every revision email matters)
+    #[serde(default)]
+    pub collapse_threads: bool,
     /// Also return highlighted subject and preview snippets per result (default: false)
     #[serde(default)]
     pub snippets: bool,
@@ -65,8 +79,46 @@ pub struct GetThreadArgs {
     pub account: Option<String>,
     /// ID of any message in the thread
     pub id: String,
-    /// Maximum messages to return (default 20, at most 50); the most recent ones are kept
+    /// Maximum messages to return (default 20, at most 50)
     pub limit: Option<usize>,
+    /// 0-based oldest-first offset into the thread. Omit to return the most recent 'limit' messages; pass 0 to read from the beginning when 'has_more' is true.
+    pub offset: Option<usize>,
+    /// Include attachment metadata (with sha256 digests) per message (default: true)
+    pub include_attachments: Option<bool>,
+    /// Include inline signature/embedded image attachments (default: false)
+    #[serde(default)]
+    pub include_inline_attachments: bool,
+    /// Include clean plain-text bodies for each message in the thread (default: false)
+    #[serde(default)]
+    pub include_bodies: bool,
+    /// Strip quoted reply chains when include_bodies is true (default: true)
+    pub strip_quoted: Option<bool>,
+    /// Maximum characters per message body when include_bodies is true
+    pub max_body_chars: Option<usize>,
+    /// Aggregate character budget across all bodies in the response (default: 60000)
+    pub max_total_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetBatchArgs {
+    /// Account name to use. Omit for the default account.
+    pub account: Option<String>,
+    /// List of email IDs to fetch (max 100 per call)
+    pub ids: Vec<String>,
+    /// Include attachment metadata (with sha256 digests) per message (default: true)
+    pub include_attachments: Option<bool>,
+    /// Include inline signature/embedded image attachments (default: false)
+    #[serde(default)]
+    pub include_inline_attachments: bool,
+    /// Include clean plain-text bodies per message (default: false)
+    #[serde(default)]
+    pub include_bodies: bool,
+    /// Strip quoted reply chains when include_bodies is true (default: true)
+    pub strip_quoted: Option<bool>,
+    /// Maximum characters per message body when include_bodies is true
+    pub max_body_chars: Option<usize>,
+    /// Aggregate character budget across all bodies in the response (default: 60000)
+    pub max_total_chars: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -296,7 +348,7 @@ impl StalwartMcp {
     }
 
     #[tool(
-        description = "Search emails with filters. Supports full-text search (Meilisearch FTS), sender/recipient/subject filters, date range, and attachment filter. At least one filter must be provided. Stalwart indexes full text asynchronously, so mail created in the last minute may not be found yet. Set 'snippets' to true to add a 'snippet' with highlighted 'subject' and 'preview' excerpts per result for the query and subject filters; the server marks matches with <mark> tags, which are returned as is (null when nothing matched)."
+        description = "Search emails with filters and pagination ({total, position, has_more, emails}). 'query' searches subject, body, and attachment text; 'body' searches body text only. Stalwart FTS matches whole words, so for job codes with suffixes (e.g. 6136A) search '6136*' or the suffix directly. Set 'collapse_threads' to true for one hit per conversation thread. Set 'snippets' to true for <mark>-highlighted excerpts (if both subject and preview snippets are null on a 'query' match, 'snippet_note' indicates an attachment match)."
     )]
     pub async fn mail_search(
         &self,
@@ -304,8 +356,11 @@ impl StalwartMcp {
     ) -> Result<CallToolResult, ErrorData> {
         // Require at least one filter
         if args.query.is_none()
+            && args.body.is_none()
             && args.from.is_none()
             && args.to.is_none()
+            && args.cc.is_none()
+            && args.bcc.is_none()
             && args.subject.is_none()
             && args.folder.is_none()
             && args.after.is_none()
@@ -341,28 +396,33 @@ impl StalwartMcp {
 
         let filters = SearchFilters {
             text: args.query.as_deref(),
+            body: args.body.as_deref(),
             from: args.from.as_deref(),
             to: args.to.as_deref(),
+            cc: args.cc.as_deref(),
+            bcc: args.bcc.as_deref(),
             subject: args.subject.as_deref(),
             mailbox_id: mailbox_id.as_deref(),
             after: args.after,
             before: args.before,
             has_attachment: args.has_attachment,
             limit,
+            offset: args.offset,
+            collapse_threads: args.collapse_threads,
         };
 
         let json = if args.snippets {
-            let emails = client
+            let result = client
                 .search_emails_with_snippets(&filters)
                 .await
                 .map_err(ErrorData::from)?;
-            serde_json::to_string_pretty(&emails)
+            serde_json::to_string_pretty(&result)
         } else {
-            let emails = client
+            let result = client
                 .search_emails(&filters)
                 .await
                 .map_err(ErrorData::from)?;
-            serde_json::to_string_pretty(&emails)
+            serde_json::to_string_pretty(&result)
         }
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
@@ -370,7 +430,7 @@ impl StalwartMcp {
     }
 
     #[tool(
-        description = "Get the conversation (thread) a message belongs to, given the ID of any message in it. Returns the messages oldest first in the server's thread order, each with subject, sender, recipients, date, flags and preview. At most 50 messages (default 20); when the thread is longer the most recent ones are returned and 'omitted' says how many older ones were left out."
+        description = "Get the conversation (thread) a message belongs to, given the ID of any message in it. Returns messages oldest first with optional attachment metadata (default: true) and clean plain-text bodies (default: false, with quoted reply stripping and aggregate character budget). Omit 'offset' for the most recent messages; pass 'offset: 0' to paginate from the oldest message when 'has_more' is true."
     )]
     pub async fn mail_get_thread(
         &self,
@@ -384,12 +444,74 @@ impl StalwartMcp {
             .get(args.account.as_deref())
             .map_err(ErrorData::from)?;
 
+        let opts = ThreadOptions {
+            limit: thread::effective_limit(args.limit),
+            offset: args.offset,
+            hydrate: HydrateOptions {
+                include_attachments: args.include_attachments.unwrap_or(true),
+                include_inline_attachments: args.include_inline_attachments,
+                include_bodies: args.include_bodies,
+                strip_quoted: args.strip_quoted.unwrap_or(true),
+                max_body_chars: args.max_body_chars,
+                max_total_chars: args.max_total_chars.unwrap_or(DEFAULT_MAX_TOTAL_BODY_CHARS),
+            },
+        };
+
         let thread = client
-            .get_thread(&args.id, thread::effective_limit(args.limit))
+            .get_thread_with_options(&args.id, &opts)
             .await
             .map_err(ErrorData::from)?;
 
         let json = serde_json::to_string_pretty(&thread)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        description = "Hydrate a batch of emails by ID (up to 100 per call) in a single request, with optional attachment metadata (including sha256 digests) and clean plain-text bodies bounded by an aggregate character budget. Ideal for hydrating multi-thread search results without N+1 calls."
+    )]
+    pub async fn mail_get_batch(
+        &self,
+        Parameters(args): Parameters<GetBatchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.rate_limiters.check("mail_get_batch")?;
+        if args.ids.is_empty() {
+            return Err(ErrorData::invalid_params("No email IDs provided", None));
+        }
+        if args.ids.len() > MAX_BATCH_IDS {
+            return Err(ErrorData::invalid_params(
+                format!("At most {MAX_BATCH_IDS} email IDs may be fetched per call"),
+                None,
+            ));
+        }
+        tracing::info!(
+            event = "mail_get_batch",
+            account = ?args.account,
+            count = args.ids.len(),
+            "Tool called"
+        );
+
+        let client = self
+            .accounts
+            .get(args.account.as_deref())
+            .map_err(ErrorData::from)?;
+
+        let opts = HydrateOptions {
+            include_attachments: args.include_attachments.unwrap_or(true),
+            include_inline_attachments: args.include_inline_attachments,
+            include_bodies: args.include_bodies,
+            strip_quoted: args.strip_quoted.unwrap_or(true),
+            max_body_chars: args.max_body_chars,
+            max_total_chars: args.max_total_chars.unwrap_or(DEFAULT_MAX_TOTAL_BODY_CHARS),
+        };
+
+        let batch = client
+            .get_emails_batch(&args.ids, &opts)
+            .await
+            .map_err(ErrorData::from)?;
+
+        let json = serde_json::to_string_pretty(&batch)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
