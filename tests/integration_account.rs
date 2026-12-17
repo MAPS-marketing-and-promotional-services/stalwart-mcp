@@ -637,7 +637,7 @@ async fn test_thread_and_search_snippets_read_only() {
     assert!(thread.messages.len() <= 5 && thread.messages.len() <= MAX_LIMIT);
     assert_eq!(thread.omitted, thread.total - thread.messages.len());
     assert!(
-        thread.messages.iter().any(|m| m.id == newest.id),
+        thread.messages.iter().any(|m| m.summary.id == newest.id),
         "the message's own id is not in its thread"
     );
 
@@ -663,13 +663,13 @@ async fn test_thread_and_search_snippets_read_only() {
     );
     eprintln!(
         "search: {} plain, {} with snippets",
-        plain.len(),
-        found.len()
+        plain.emails.len(),
+        found.emails.len()
     );
-    assert_eq!(found.len(), plain.len());
-    let with_snippet = found.iter().filter(|f| f.snippet.is_some()).count();
+    assert_eq!(found.emails.len(), plain.emails.len());
+    let with_snippet = found.emails.iter().filter(|f| f.snippet.is_some()).count();
     eprintln!("results with a snippet entry: {with_snippet}");
-    for entry in &found {
+    for entry in &found.emails {
         let shape = serde_json::to_value(entry).expect("json");
         assert!(shape.get("snippet").is_some(), "missing snippet key");
         assert!(shape.get("id").is_some() && shape.get("subject").is_some());
