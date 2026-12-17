@@ -187,14 +187,18 @@ async fn find_by_subject(
             .await
         {
             Ok(found) => {
-                if found.iter().any(|e| e.id == id) {
+                if found.emails.iter().any(|e| e.id == id) {
                     eprintln!("Email/query by subject found {id} on attempt {attempt}");
                     return Ok(());
                 }
                 last = format!(
                     "not found among {} results {:?}",
-                    found.len(),
-                    found.iter().map(|e| e.id.as_str()).collect::<Vec<_>>()
+                    found.emails.len(),
+                    found
+                        .emails
+                        .iter()
+                        .map(|e| e.id.as_str())
+                        .collect::<Vec<_>>()
                 );
             }
             Err(e) => last = format!("Email/query failed: {e}"),

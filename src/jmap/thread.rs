@@ -4,29 +4,53 @@
 //! Checked against Stalwart 1.1.1 (`crates/jmap/src/thread/get.rs`):
 //! `Thread/get` returns `list` of `{id, emailIds}` and puts an unknown thread
 //! in `notFound`; `emailIds` come in the server's own order, which is kept.
-//! The typed `jmap-client` models both methods, so no raw call is needed.
 
 use crate::error::AppError;
 use crate::jmap::JmapClient;
-use crate::jmap::mail::{EmailSummary, email_to_summary};
+use crate::jmap::mail::{HydrateOptions, HydratedMessage};
 use jmap_client::email;
 use serde::Serialize;
-use std::collections::HashMap;
 
 /// Messages returned when `limit` is omitted.
 pub const DEFAULT_LIMIT: usize = 20;
 /// Most messages one call returns; a larger `limit` is lowered to this.
 pub const MAX_LIMIT: usize = 50;
 
+/// Options for [`JmapClient::get_thread_with_options`].
+#[derive(Debug, Clone)]
+pub struct ThreadOptions {
+    pub limit: usize,
+    /// 0-based oldest-first offset into the thread. When `None`, returns the
+    /// most recent `limit` messages (tail).
+    pub offset: Option<usize>,
+    pub hydrate: HydrateOptions,
+}
+
+impl Default for ThreadOptions {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_LIMIT,
+            offset: None,
+            hydrate: HydrateOptions::default(),
+        }
+    }
+}
+
 /// A conversation, oldest message first (the server's thread order).
 #[derive(Debug, Serialize)]
 pub struct ThreadView {
     pub thread_id: String,
-    /// Messages in the thread, including the omitted ones.
+    /// Messages in the thread, including omitted ones.
     pub total: usize,
-    /// Older messages left out because the thread is longer than the limit.
+    /// 0-based index of the first returned message within the thread.
+    pub offset: usize,
+    /// Messages left out of this page (older messages when `offset` was omitted;
+    /// newer messages remaining after this page when `offset` was set).
     pub omitted: usize,
-    pub messages: Vec<EmailSummary>,
+    /// True when more messages can be fetched by passing a different `offset`.
+    pub has_more: bool,
+    pub truncated_count: usize,
+    pub messages: Vec<HydratedMessage>,
 }
 
 /// The effective limit: [`DEFAULT_LIMIT`] when absent, at least 1, at most
@@ -35,23 +59,51 @@ pub fn effective_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
-/// The most recent `limit` ids (the tail of the thread order) and how many
-/// older ones were left out.
-pub fn recent_ids(ids: &[String], limit: usize) -> (&[String], usize) {
-    let omitted = ids.len().saturating_sub(limit);
-    (&ids[omitted..], omitted)
-}
-
-/// Order `summaries` like `ids`; ids the server did not return are dropped.
-pub fn in_thread_order(ids: &[String], summaries: Vec<EmailSummary>) -> Vec<EmailSummary> {
-    let mut by_id: HashMap<String, EmailSummary> =
-        summaries.into_iter().map(|s| (s.id.clone(), s)).collect();
-    ids.iter().filter_map(|id| by_id.remove(id)).collect()
+/// Slice `ids` according to `offset` and `limit`.
+///
+/// When `offset` is `None`, returns the tail (most recent `limit` messages)
+/// and sets `has_more = start > 0` so callers can fetch older messages with
+/// `offset: 0`. When `offset` is `Some(start)`, slices forward from `start`
+/// and sets `has_more = end < ids.len()`.
+pub fn slice_thread_ids(
+    ids: &[String],
+    offset: Option<usize>,
+    limit: usize,
+) -> (&[String], usize, usize, bool) {
+    let total = ids.len();
+    match offset {
+        None => {
+            let start = total.saturating_sub(limit);
+            (&ids[start..], start, start, start > 0)
+        }
+        Some(off) => {
+            let start = off.min(total);
+            let end = start.saturating_add(limit).min(total);
+            let omitted = total.saturating_sub(end);
+            (&ids[start..end], start, omitted, end < total)
+        }
+    }
 }
 
 impl JmapClient {
     /// The thread of message `email_id`, at most `limit` most recent messages.
     pub async fn get_thread(&self, email_id: &str, limit: usize) -> Result<ThreadView, AppError> {
+        self.get_thread_with_options(
+            email_id,
+            &ThreadOptions {
+                limit,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// The thread of message `email_id`, with pagination and optional hydration.
+    pub async fn get_thread_with_options(
+        &self,
+        email_id: &str,
+        opts: &ThreadOptions,
+    ) -> Result<ThreadView, AppError> {
         let thread_id = self.thread_id_of(email_id).await?;
 
         let mut request = self.client.build();
@@ -70,36 +122,17 @@ impl JmapClient {
             .email_ids()
             .to_vec();
 
-        let (ids, omitted) = recent_ids(&all_ids, limit);
-        let mut request = self.client.build();
-        request
-            .get_email()
-            .account_id(&self.account_id)
-            .ids(ids.iter().map(String::as_str))
-            .properties([
-                email::Property::Id,
-                email::Property::ThreadId,
-                email::Property::Subject,
-                email::Property::From,
-                email::Property::To,
-                email::Property::Cc,
-                email::Property::ReceivedAt,
-                email::Property::Keywords,
-                email::Property::HasAttachment,
-                email::Property::MailboxIds,
-                email::Property::Preview,
-            ]);
-        let response = request
-            .send_get_email()
-            .await
-            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
-        let summaries = response.list().iter().map(email_to_summary).collect();
+        let (slice, start, omitted, has_more) = slice_thread_ids(&all_ids, opts.offset, opts.limit);
+        let batch = self.get_emails_batch(slice, &opts.hydrate).await?;
 
         Ok(ThreadView {
             thread_id,
             total: all_ids.len(),
+            offset: start,
             omitted,
-            messages: in_thread_order(ids, summaries),
+            has_more,
+            truncated_count: batch.truncated_count,
+            messages: batch.emails,
         })
     }
 
@@ -126,25 +159,31 @@ impl JmapClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jmap::mail::EmailSummary;
 
     fn ids(n: usize) -> Vec<String> {
         (1..=n).map(|i| format!("m{i}")).collect()
     }
 
-    fn summary(id: &str) -> EmailSummary {
-        EmailSummary {
-            id: id.into(),
-            thread_id: Some("t1".into()),
-            subject: Some("Re: Plans".into()),
-            from: vec!["Ada <ada@example.org>".into()],
-            to: vec!["bob@example.org".into()],
-            cc: vec![],
-            received_at: Some(1_700_000_000),
-            is_unread: false,
-            is_flagged: false,
-            has_attachment: false,
-            mailbox_ids: vec!["mb1".into()],
-            preview: Some("See you at noon".into()),
+    fn hydrated(id: &str) -> HydratedMessage {
+        HydratedMessage {
+            summary: EmailSummary {
+                id: id.into(),
+                thread_id: Some("t1".into()),
+                subject: Some("Re: Plans".into()),
+                from: vec!["Ada <ada@example.org>".into()],
+                to: vec!["bob@example.org".into()],
+                cc: vec![],
+                received_at: Some(1_700_000_000),
+                is_unread: false,
+                is_flagged: false,
+                has_attachment: false,
+                mailbox_ids: vec!["mb1".into()],
+                preview: Some("See you at noon".into()),
+            },
+            text_body: None,
+            body_truncated: false,
+            attachments: None,
         }
     }
 
@@ -157,30 +196,30 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_most_recent_and_counts_the_omitted() {
+    fn tail_and_offset_pagination_cover_full_thread() {
         let all = ids(5);
-        let (kept, omitted) = recent_ids(&all, 3);
+        // Default tail mode
+        let (kept, start, omitted, has_more) = slice_thread_ids(&all, None, 3);
         assert_eq!(kept, ["m3", "m4", "m5"]);
-        assert_eq!(omitted, 2);
-        let (kept, omitted) = recent_ids(&all, 5);
-        assert_eq!((kept.len(), omitted), (5, 0));
-        let (kept, omitted) = recent_ids(&all, 50);
-        assert_eq!((kept.len(), omitted), (5, 0));
-        let (kept, omitted) = recent_ids(&[], 3);
-        assert_eq!((kept.len(), omitted), (0, 0));
-    }
+        assert_eq!((start, omitted, has_more), (2, 2, true));
 
-    #[test]
-    fn messages_follow_the_thread_order() {
-        let order = ids(3);
-        let got = in_thread_order(&order, vec![summary("m3"), summary("m1"), summary("x9")]);
-        let got: Vec<&str> = got.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(got, ["m1", "m3"]);
+        // Explicit offset mode reaches the oldest messages
+        let (kept, start, omitted, has_more) = slice_thread_ids(&all, Some(0), 2);
+        assert_eq!(kept, ["m1", "m2"]);
+        assert_eq!((start, omitted, has_more), (0, 3, true));
+
+        let (kept, start, omitted, has_more) = slice_thread_ids(&all, Some(4), 5);
+        assert_eq!(kept, ["m5"]);
+        assert_eq!((start, omitted, has_more), (4, 0, false));
+
+        // Out-of-bounds offset returns empty safely
+        let (kept, start, omitted, has_more) = slice_thread_ids(&all, Some(99), 5);
+        assert!(kept.is_empty());
+        assert_eq!((start, omitted, has_more), (5, 0, false));
     }
 
     #[test]
     fn thread_response_shape_parses() {
-        // Thread/get as Stalwart 1.1.1 answers it.
         let response: jmap_client::core::response::ThreadGetResponse =
             serde_json::from_value(serde_json::json!({
                 "accountId": "a1", "state": "s1",
@@ -197,12 +236,17 @@ mod tests {
         let view = ThreadView {
             thread_id: "t1".into(),
             total: 3,
+            offset: 2,
             omitted: 2,
-            messages: vec![summary("m3")],
+            has_more: true,
+            truncated_count: 0,
+            messages: vec![hydrated("m3")],
         };
         let out = serde_json::to_value(&view).expect("json");
         assert_eq!(out["total"], 3);
+        assert_eq!(out["offset"], 2);
         assert_eq!(out["omitted"], 2);
+        assert_eq!(out["has_more"], true);
         assert_eq!(out["messages"][0]["subject"], "Re: Plans");
         assert_eq!(out["messages"][0]["preview"], "See you at noon");
     }
