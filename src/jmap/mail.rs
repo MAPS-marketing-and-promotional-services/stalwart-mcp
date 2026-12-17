@@ -1,6 +1,8 @@
 use crate::error::AppError;
 use crate::jmap::JmapClient;
 use crate::jmap::raw::parse_args;
+use crate::jmap::text::{html_to_text, truncate_chars};
+use base64::Engine;
 use jmap_client::core::query::Filter;
 use jmap_client::core::response::{
     EmailSetResponse, EmailSubmissionSetResponse, TaggedMethodResponse,
@@ -12,6 +14,7 @@ use jmap_client::identity::Identity;
 use jmap_client::mailbox;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 #[derive(Debug, Serialize)]
 pub struct MailboxInfo {
@@ -26,18 +29,7 @@ pub struct MailboxInfo {
 #[derive(Debug, Serialize)]
 pub struct EmailSummary {
     pub id: String,
-    pub subject: Option<String>,
-    pub from: Vec<String>,
-    pub to: Vec<String>,
-    pub received_at: Option<i64>,
-    pub is_unread: bool,
-    pub is_flagged: bool,
-    pub preview: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct EmailDetail {
-    pub id: String,
+    pub thread_id: Option<String>,
     pub subject: Option<String>,
     pub from: Vec<String>,
     pub to: Vec<String>,
@@ -45,8 +37,31 @@ pub struct EmailDetail {
     pub received_at: Option<i64>,
     pub is_unread: bool,
     pub is_flagged: bool,
+    pub has_attachment: bool,
+    pub mailbox_ids: Vec<String>,
+    pub preview: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmailDetail {
+    pub id: String,
+    pub thread_id: Option<String>,
+    pub message_id: Option<String>,
+    pub in_reply_to: Vec<String>,
+    pub references: Vec<String>,
+    pub mailbox_ids: Vec<String>,
+    pub subject: Option<String>,
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub received_at: Option<i64>,
+    pub is_unread: bool,
+    pub is_flagged: bool,
     pub text_body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub html_body: Option<String>,
+    pub body_truncated: bool,
     pub attachments: Vec<AttachmentInfo>,
     /// The message's `X-Spam-*` headers in message order (topmost first), so a
     /// junk verdict can be explained. Stalwart 1.2 adds `X-Spam-Status`
@@ -58,6 +73,27 @@ pub struct EmailDetail {
     /// Why `spam_headers` could not be read; the message itself is complete.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spam_headers_error: Option<String>,
+}
+
+/// Options controlling how [`JmapClient::get_email_with_options`] shapes the
+/// returned [`EmailDetail`].
+#[derive(Debug, Clone)]
+pub struct GetEmailOptions {
+    pub include_html: bool,
+    pub include_inline_attachments: bool,
+    pub max_body_chars: Option<usize>,
+    pub expand_attached_emails: bool,
+}
+
+impl Default for GetEmailOptions {
+    fn default() -> Self {
+        Self {
+            include_html: false,
+            include_inline_attachments: false,
+            max_body_chars: None,
+            expand_attached_emails: true,
+        }
+    }
 }
 
 /// One raw message header, with folded lines joined.
@@ -76,7 +112,10 @@ const MAX_SPAM_HEADER_BYTES: usize = 8 * 1024;
 /// Longest spam header name returned, in bytes; the server's own are far shorter.
 const MAX_SPAM_HEADER_NAME_BYTES: usize = 128;
 const JMAP_MAIL: &str = "urn:ietf:params:jmap:mail";
+const JMAP_BLOB: &str = "urn:ietf:params:jmap:blob";
 const EMAIL_GET: &str = "Email/get";
+const EMAIL_PARSE: &str = "Email/parse";
+const BLOB_GET: &str = "Blob/get";
 
 /// `Email/get` for the full raw header list (RFC 8621 section 4.1.3,
 /// `headers`). jmap-client 0.4 does not model that property on `Email`.
@@ -144,11 +183,58 @@ fn truncated(mut text: String, max: usize) -> String {
     text
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttachmentInfo {
     pub name: Option<String>,
     pub content_type: Option<String>,
     pub size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
+    pub is_inline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_email_part_id: Option<String>,
+}
+
+/// Classify whether a MIME attachment part is an inline image (signature/embedded
+/// graphic) vs a real document attachment.
+pub(crate) fn is_inline_part(
+    disposition: Option<&str>,
+    cid: Option<&str>,
+    content_type: Option<&str>,
+) -> bool {
+    if let Some(d) = disposition {
+        return d.eq_ignore_ascii_case("inline");
+    }
+    cid.is_some() && content_type.is_some_and(|ct| ct.to_ascii_lowercase().starts_with("image/"))
+}
+
+/// Normalize a JMAP `digest:sha-256` value (RFC 9404 base64 or hex) to lowercase hex.
+pub(crate) fn normalize_sha256_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .ok()?;
+    if decoded.len() != 32 {
+        return None;
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in decoded {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
 }
 
 #[derive(Debug, Default)]
@@ -271,11 +357,15 @@ impl JmapClient {
             .ids(ids.iter().copied())
             .properties([
                 email::Property::Id,
+                email::Property::ThreadId,
                 email::Property::Subject,
                 email::Property::From,
                 email::Property::To,
+                email::Property::Cc,
                 email::Property::ReceivedAt,
                 email::Property::Keywords,
+                email::Property::HasAttachment,
+                email::Property::MailboxIds,
                 email::Property::Preview,
             ]);
 
@@ -322,11 +412,15 @@ impl JmapClient {
             .ids(ids.iter().copied())
             .properties([
                 email::Property::Id,
+                email::Property::ThreadId,
                 email::Property::Subject,
                 email::Property::From,
                 email::Property::To,
+                email::Property::Cc,
                 email::Property::ReceivedAt,
                 email::Property::Keywords,
+                email::Property::HasAttachment,
+                email::Property::MailboxIds,
                 email::Property::Preview,
             ]);
 
@@ -675,6 +769,15 @@ impl JmapClient {
     }
 
     pub async fn get_email(&self, email_id: &str) -> Result<EmailDetail, AppError> {
+        self.get_email_with_options(email_id, &GetEmailOptions::default())
+            .await
+    }
+
+    pub async fn get_email_with_options(
+        &self,
+        email_id: &str,
+        opts: &GetEmailOptions,
+    ) -> Result<EmailDetail, AppError> {
         let mut request = self.client.build();
 
         request
@@ -683,10 +786,16 @@ impl JmapClient {
             .ids([email_id])
             .properties([
                 email::Property::Id,
+                email::Property::ThreadId,
+                email::Property::MessageId,
+                email::Property::InReplyTo,
+                email::Property::References,
+                email::Property::MailboxIds,
                 email::Property::Subject,
                 email::Property::From,
                 email::Property::To,
                 email::Property::Cc,
+                email::Property::Bcc,
                 email::Property::ReceivedAt,
                 email::Property::Keywords,
                 email::Property::BodyValues,
@@ -706,9 +815,161 @@ impl JmapClient {
             AppError::NotFound("Email not found".into())
         })?;
 
-        let mut detail = email_to_detail(email);
+        let mut detail = email_to_detail_with_options(email, opts);
         apply_spam_headers(&mut detail, spam_headers);
+
+        if opts.expand_attached_emails {
+            let nested = self
+                .expand_attached_email_parts(&detail.attachments, opts.include_inline_attachments)
+                .await;
+            detail.attachments.extend(nested);
+        }
+
+        if !opts.include_inline_attachments {
+            detail.attachments.retain(|a| !a.is_inline);
+        }
+
+        let blob_ids: Vec<String> = detail
+            .attachments
+            .iter()
+            .filter_map(|a| a.blob_id.clone())
+            .collect();
+        if !blob_ids.is_empty() {
+            let digests = self.blob_digests_sha256(&blob_ids).await;
+            for att in &mut detail.attachments {
+                if let Some(ref bid) = att.blob_id
+                    && let Some(hash) = digests.get(bid)
+                {
+                    att.sha256 = Some(hash.clone());
+                }
+            }
+        }
+
         Ok(detail)
+    }
+
+    /// Best-effort SHA-256 lookup via RFC 9404 `Blob/get` (`digest:sha-256`).
+    /// Returns an empty map if the server does not support the blob capability.
+    pub(crate) async fn blob_digests_sha256(&self, blob_ids: &[String]) -> HashMap<String, String> {
+        let Ok(raw) = self.raw() else {
+            return HashMap::new();
+        };
+        let mut unique: Vec<&str> = Vec::new();
+        for id in blob_ids {
+            if !unique.contains(&id.as_str()) {
+                unique.push(id.as_str());
+            }
+        }
+        let mut out = HashMap::new();
+        for chunk in unique.chunks(500) {
+            let args = json!({
+                "accountId": raw.account_id(),
+                "ids": chunk,
+                "properties": ["digest:sha-256"],
+            });
+            let Ok(resp) = raw.call(&[JMAP_BLOB], BLOB_GET, args).await else {
+                break;
+            };
+            if let Some(list) = resp.get("list").and_then(Value::as_array) {
+                for item in list {
+                    let Some(id) = item.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(raw_digest) = item.get("digest:sha-256").and_then(Value::as_str)
+                        && let Some(hex) = normalize_sha256_digest(raw_digest)
+                    {
+                        out.insert(id.to_string(), hex);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Expand one level of `message/rfc822` attached emails via `Email/parse`.
+    pub(crate) async fn expand_attached_email_parts(
+        &self,
+        attachments: &[AttachmentInfo],
+        include_inline: bool,
+    ) -> Vec<AttachmentInfo> {
+        let rfc822_parts: Vec<(&str, String)> = attachments
+            .iter()
+            .filter(|a| {
+                a.content_type
+                    .as_deref()
+                    .is_some_and(|ct| ct.eq_ignore_ascii_case("message/rfc822"))
+            })
+            .filter_map(|a| {
+                let bid = a.blob_id.as_deref()?;
+                let parent_ref = a.part_id.clone().unwrap_or_else(|| bid.to_string());
+                Some((bid, parent_ref))
+            })
+            .collect();
+
+        if rfc822_parts.is_empty() {
+            return Vec::new();
+        }
+        let Ok(raw) = self.raw() else {
+            return Vec::new();
+        };
+        let blob_ids: Vec<&str> = rfc822_parts.iter().map(|(bid, _)| *bid).collect();
+        let args = json!({
+            "accountId": raw.account_id(),
+            "blobIds": blob_ids,
+            "properties": ["attachments"],
+        });
+        let Ok(resp) = raw.call(&[JMAP_MAIL], EMAIL_PARSE, args).await else {
+            return Vec::new();
+        };
+        let Some(parsed) = resp.get("parsed").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+
+        let mut nested = Vec::new();
+        for (bid, parent_ref) in rfc822_parts {
+            let Some(child_parts) = parsed
+                .get(bid)
+                .and_then(|e| e.get("attachments"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for part in child_parts {
+                let disposition = part
+                    .get("disposition")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let cid = part.get("cid").and_then(Value::as_str).map(str::to_string);
+                let content_type = part.get("type").and_then(Value::as_str).map(str::to_string);
+                let inline = is_inline_part(
+                    disposition.as_deref(),
+                    cid.as_deref(),
+                    content_type.as_deref(),
+                );
+                if inline && !include_inline {
+                    continue;
+                }
+                nested.push(AttachmentInfo {
+                    name: part.get("name").and_then(Value::as_str).map(str::to_string),
+                    content_type,
+                    size: part.get("size").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    blob_id: part
+                        .get("blobId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    part_id: part
+                        .get("partId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    disposition,
+                    cid,
+                    is_inline: inline,
+                    sha256: None,
+                    parent_email_part_id: Some(parent_ref.clone()),
+                });
+            }
+        }
+        nested
     }
 
     /// The `X-Spam-*` headers of one email (see [`EmailDetail::spam_headers`]).
@@ -917,48 +1178,11 @@ fn attach_snippets(emails: Vec<EmailSummary>, snippets: &[SearchSnippet]) -> Vec
 
 pub(crate) fn email_to_summary(e: &email::Email) -> EmailSummary {
     let keywords = e.keywords();
+    let mut mailbox_ids: Vec<String> = e.mailbox_ids().into_iter().map(str::to_string).collect();
+    mailbox_ids.sort();
     EmailSummary {
         id: e.id().unwrap_or_default().to_string(),
-        subject: e.subject().map(|s| s.to_string()),
-        from: extract_addresses(e.from()),
-        to: extract_addresses(e.to()),
-        received_at: e.received_at(),
-        is_unread: !keywords.contains(&"$seen"),
-        is_flagged: keywords.contains(&"$flagged"),
-        preview: e.preview().map(|s| s.to_string()),
-    }
-}
-
-fn email_to_detail(e: &email::Email) -> EmailDetail {
-    let keywords = e.keywords();
-
-    let text_body = e
-        .text_body()
-        .and_then(|parts| parts.first())
-        .and_then(|part| part.part_id())
-        .and_then(|id| e.body_value(id))
-        .map(|bv| bv.value().to_string());
-
-    let html_body = e
-        .html_body()
-        .and_then(|parts| parts.first())
-        .and_then(|part| part.part_id())
-        .and_then(|id| e.body_value(id))
-        .map(|bv| bv.value().to_string());
-
-    let attachments = e
-        .attachments()
-        .unwrap_or_default()
-        .iter()
-        .map(|part| AttachmentInfo {
-            name: part.name().map(|s| s.to_string()),
-            content_type: part.content_type().map(|s| s.to_string()),
-            size: part.size(),
-        })
-        .collect();
-
-    EmailDetail {
-        id: e.id().unwrap_or_default().to_string(),
+        thread_id: e.thread_id().map(str::to_string),
         subject: e.subject().map(|s| s.to_string()),
         from: extract_addresses(e.from()),
         to: extract_addresses(e.to()),
@@ -966,8 +1190,108 @@ fn email_to_detail(e: &email::Email) -> EmailDetail {
         received_at: e.received_at(),
         is_unread: !keywords.contains(&"$seen"),
         is_flagged: keywords.contains(&"$flagged"),
+        has_attachment: e.has_attachment(),
+        mailbox_ids,
+        preview: e.preview().map(|s| s.to_string()),
+    }
+}
+
+pub(crate) fn extract_attachments(e: &email::Email) -> Vec<AttachmentInfo> {
+    e.attachments()
+        .unwrap_or_default()
+        .iter()
+        .map(|part| {
+            let disposition = part.content_disposition().map(str::to_string);
+            let cid = part.content_id().map(str::to_string);
+            let content_type = part.content_type().map(str::to_string);
+            let is_inline = is_inline_part(
+                disposition.as_deref(),
+                cid.as_deref(),
+                content_type.as_deref(),
+            );
+            AttachmentInfo {
+                name: part.name().map(str::to_string),
+                content_type,
+                size: part.size(),
+                blob_id: part.blob_id().map(str::to_string),
+                part_id: part.part_id().map(str::to_string),
+                disposition,
+                cid,
+                is_inline,
+                sha256: None,
+                parent_email_part_id: None,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn extract_clean_text_body(e: &email::Email) -> (Option<String>, Option<String>) {
+    let raw_html = e
+        .html_body()
+        .and_then(|parts| parts.first())
+        .and_then(|part| part.part_id())
+        .and_then(|id| e.body_value(id))
+        .map(|bv| bv.value().to_string());
+
+    let text_part = e.text_body().and_then(|parts| parts.first());
+    let text_body = match text_part {
+        Some(part) => part.part_id().and_then(|id| e.body_value(id)).map(|bv| {
+            let raw = bv.value();
+            if part
+                .content_type()
+                .is_some_and(|ct| ct.eq_ignore_ascii_case("text/html"))
+            {
+                html_to_text(raw)
+            } else {
+                raw.to_string()
+            }
+        }),
+        None => raw_html.as_deref().map(html_to_text),
+    };
+
+    (text_body, raw_html)
+}
+
+fn email_to_detail_with_options(e: &email::Email, opts: &GetEmailOptions) -> EmailDetail {
+    let keywords = e.keywords();
+    let mut mailbox_ids: Vec<String> = e.mailbox_ids().into_iter().map(str::to_string).collect();
+    mailbox_ids.sort();
+
+    let (mut text_body, raw_html) = extract_clean_text_body(e);
+    let mut body_truncated = false;
+    if let (Some(max_chars), Some(text)) = (opts.max_body_chars, text_body.as_deref()) {
+        let (cut, truncated) = truncate_chars(text, max_chars);
+        text_body = Some(cut);
+        body_truncated = truncated;
+    }
+
+    let html_body = if opts.include_html { raw_html } else { None };
+    let attachments = extract_attachments(e);
+
+    EmailDetail {
+        id: e.id().unwrap_or_default().to_string(),
+        thread_id: e.thread_id().map(str::to_string),
+        message_id: e.message_id().and_then(|ids| ids.first()).cloned(),
+        in_reply_to: e
+            .in_reply_to()
+            .map(|ids| ids.iter().map(ToString::to_string).collect())
+            .unwrap_or_default(),
+        references: e
+            .references()
+            .map(|ids| ids.iter().map(ToString::to_string).collect())
+            .unwrap_or_default(),
+        mailbox_ids,
+        subject: e.subject().map(|s| s.to_string()),
+        from: extract_addresses(e.from()),
+        to: extract_addresses(e.to()),
+        cc: extract_addresses(e.cc()),
+        bcc: extract_addresses(e.bcc()),
+        received_at: e.received_at(),
+        is_unread: !keywords.contains(&"$seen"),
+        is_flagged: keywords.contains(&"$flagged"),
         text_body,
         html_body,
+        body_truncated,
         attachments,
         spam_headers: Vec::new(),
         spam_headers_error: None,
@@ -1357,12 +1681,16 @@ mod snippet_tests {
     fn summary(id: &str) -> EmailSummary {
         EmailSummary {
             id: id.into(),
+            thread_id: Some("t1".into()),
             subject: Some("Plans".into()),
             from: vec![],
             to: vec![],
+            cc: vec![],
             received_at: Some(1_700_000_000),
             is_unread: true,
             is_flagged: false,
+            has_attachment: false,
+            mailbox_ids: vec!["mb1".into()],
             preview: Some("Lunch plans".into()),
         }
     }
@@ -1413,7 +1741,7 @@ mod snippet_tests {
     fn summary_output_without_snippets_is_unchanged() {
         let value = serde_json::to_value(summary("m1")).expect("json");
         assert!(value.get("snippet").is_none());
-        assert_eq!(value.as_object().map(|o| o.len()), Some(8));
+        assert_eq!(value.as_object().map(|o| o.len()), Some(12));
     }
 
     #[test]
@@ -1478,15 +1806,22 @@ mod spam_header_tests {
     fn bare_detail() -> EmailDetail {
         EmailDetail {
             id: "m1".into(),
+            thread_id: None,
+            message_id: None,
+            in_reply_to: Vec::new(),
+            references: Vec::new(),
+            mailbox_ids: Vec::new(),
             subject: None,
             from: Vec::new(),
             to: Vec::new(),
             cc: Vec::new(),
+            bcc: Vec::new(),
             received_at: None,
             is_unread: false,
             is_flagged: false,
             text_body: None,
             html_body: None,
+            body_truncated: false,
             attachments: Vec::new(),
             spam_headers: Vec::new(),
             spam_headers_error: None,
@@ -1663,5 +1998,83 @@ mod special_mailbox_tests {
         )
         .expect("valid Email/set response");
         assert!(updated_count(&response).is_err());
+    }
+}
+
+#[cfg(test)]
+mod enrichment_tests {
+    use super::*;
+
+    #[test]
+    fn inline_classification_distinguishes_images_from_pdfs_with_cid() {
+        assert!(is_inline_part(Some("inline"), None, Some("image/png")));
+        assert!(is_inline_part(
+            None,
+            Some("img001@outlook"),
+            Some("image/jpeg")
+        ));
+        // PDFs attached by Outlook often carry a Content-ID with disposition=attachment or null.
+        assert!(!is_inline_part(
+            Some("attachment"),
+            Some("pdf-cid"),
+            Some("application/pdf")
+        ));
+        assert!(!is_inline_part(
+            None,
+            Some("pdf-cid"),
+            Some("application/pdf")
+        ));
+        assert!(!is_inline_part(Some("attachment"), None, Some("image/png")));
+    }
+
+    #[test]
+    fn sha256_digest_normalizes_base64_and_hex() {
+        let hex = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert_eq!(normalize_sha256_digest(hex).as_deref(), Some(hex));
+        // base64 of sha256("hello")
+        let b64 = "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=";
+        assert_eq!(normalize_sha256_digest(b64).as_deref(), Some(hex));
+        assert_eq!(normalize_sha256_digest("not-a-digest"), None);
+    }
+
+    #[test]
+    fn html_only_email_converts_to_plain_text_without_duplication() {
+        let email: email::Email = serde_json::from_value(json!({
+            "id": "m9",
+            "threadId": "t9",
+            "mailboxIds": {"e": true, "a": true},
+            "subject": "MAS 6136",
+            "textBody": [{"partId": "1", "type": "text/html"}],
+            "htmlBody": [{"partId": "1", "type": "text/html"}],
+            "bodyValues": {
+                "1": {"value": "<html><body><p>Hi team,</p><p>Quote RM 1,929.96</p></body></html>"}
+            },
+            "attachments": [
+                {"partId": "2", "blobId": "b-sig", "name": "sig.png", "type": "image/png", "size": 1200, "disposition": "inline"},
+                {"partId": "3", "blobId": "b-pdf", "name": "R2.pdf", "type": "application/pdf", "size": 45000, "disposition": "attachment"}
+            ]
+        }))
+        .expect("email");
+
+        let detail = email_to_detail_with_options(
+            &email,
+            &GetEmailOptions {
+                include_html: false,
+                include_inline_attachments: false,
+                max_body_chars: Some(15),
+                expand_attached_emails: false,
+            },
+        );
+        assert_eq!(detail.thread_id.as_deref(), Some("t9"));
+        assert_eq!(detail.mailbox_ids, vec!["a", "e"]);
+        assert!(detail.html_body.is_none());
+        assert!(detail.body_truncated);
+        let text = detail.text_body.as_deref().expect("text");
+        assert!(!text.contains("<html>"), "{text}");
+        assert!(text.starts_with("Hi team,"), "{text}");
+        assert_eq!(detail.attachments.len(), 2);
+        assert!(detail.attachments[0].is_inline);
+        assert!(!detail.attachments[1].is_inline);
+        assert_eq!(detail.attachments[1].blob_id.as_deref(), Some("b-pdf"));
     }
 }
