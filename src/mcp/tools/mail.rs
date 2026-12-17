@@ -1,6 +1,7 @@
 use crate::jmap::attachment::{
     DEFAULT_MAX_ATTACHMENT_BYTES, DownloadMode, HARD_MAX_ATTACHMENT_BYTES, build_download_result,
 };
+use crate::jmap::folder::ParentChange;
 use crate::jmap::mail::{
     ComposeAttachment, ComposeEmail, DEFAULT_MAX_TOTAL_BODY_CHARS, GetEmailOptions, HydrateOptions,
     MAX_BATCH_IDS, SearchFilters,
@@ -239,6 +240,48 @@ pub struct MoveArgs {
     pub id: String,
     /// Target folder name (e.g. "Archive", "Trash") or mailbox ID
     pub folder: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BulkMoveArgs {
+    /// Account name to use. Omit for the default account.
+    pub account: Option<String>,
+    /// List of email message IDs to move (chunked automatically at <= 500 per JMAP request)
+    pub ids: Vec<String>,
+    /// Target folder name (e.g. "Archive", "INBOX") or mailbox ID
+    pub folder: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FolderCreateArgs {
+    /// Account name to use. Omit for the default account.
+    pub account: Option<String>,
+    /// Name of the new folder to create
+    pub name: String,
+    /// Optional parent folder name or ID (omit to create a top-level folder)
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FolderRenameArgs {
+    /// Account name to use. Omit for the default account.
+    pub account: Option<String>,
+    /// Existing folder name or ID
+    pub folder: String,
+    /// New name for the folder (optional if only reparenting)
+    pub new_name: Option<String>,
+    /// New parent folder name or ID; pass "" (empty string) to move to top level, omit to leave unchanged
+    pub new_parent: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FolderDeleteArgs {
+    /// Account name to use. Omit for the default account.
+    pub account: Option<String>,
+    /// Folder name or ID to delete (must be empty and not a special-role folder)
+    pub folder: String,
+    /// Exact folder name to confirm deletion (prevents accidental deletion)
+    pub confirm_name: String,
 }
 
 /// Attachment to upload and include on a draft or outgoing email.
@@ -927,6 +970,153 @@ impl StalwartMcp {
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Email {} moved to {}",
             args.id, args.folder
+        ))]))
+    }
+
+    #[tool(
+        description = "Move multiple emails to a target folder in JMAP-safe batches (<= 500 per request). Returns {moved, failed: [{id, reason}]} so partial failures are never dropped."
+    )]
+    pub async fn mail_bulk_move(
+        &self,
+        Parameters(args): Parameters<BulkMoveArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.rate_limiters.check("mail_bulk_move")?;
+        if args.ids.is_empty() {
+            return Err(ErrorData::invalid_params("No email IDs provided", None));
+        }
+
+        tracing::info!(
+            event = "mail_bulk_move",
+            account = ?args.account,
+            count = args.ids.len(),
+            folder = %args.folder,
+            "Tool called"
+        );
+
+        let client = self
+            .accounts
+            .get(args.account.as_deref())
+            .map_err(ErrorData::from)?;
+
+        let target_id = client
+            .resolve_folder_unlisted(&args.folder)
+            .await
+            .map_err(ErrorData::from)?;
+
+        let result = client
+            .bulk_move_detailed(&args.ids, &target_id)
+            .await
+            .map_err(ErrorData::from)?;
+
+        let json = serde_json::to_string_pretty(&result)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    }
+
+    #[tool(
+        description = "Create a new mail folder (optionally under a parent folder). Returns the new folder ID."
+    )]
+    pub async fn mail_folder_create(
+        &self,
+        Parameters(args): Parameters<FolderCreateArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.rate_limiters.check("mail_folder_create")?;
+        tracing::info!(event = "mail_folder_create", account = ?args.account, name = %args.name, "Tool called");
+
+        let client = self
+            .accounts
+            .get(args.account.as_deref())
+            .map_err(ErrorData::from)?;
+
+        let parent_id = match args.parent.as_deref() {
+            Some(parent) => Some(
+                client
+                    .resolve_folder_unlisted(parent)
+                    .await
+                    .map_err(ErrorData::from)?,
+            ),
+            None => None,
+        };
+
+        let id = client
+            .create_folder(&args.name, parent_id.as_deref())
+            .await
+            .map_err(ErrorData::from)?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Folder '{}' created (ID: {id})",
+            args.name.trim()
+        ))]))
+    }
+
+    #[tool(description = "Rename and/or reparent an existing mail folder.")]
+    pub async fn mail_folder_rename(
+        &self,
+        Parameters(args): Parameters<FolderRenameArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.rate_limiters.check("mail_folder_rename")?;
+        tracing::info!(event = "mail_folder_rename", account = ?args.account, folder = %args.folder, "Tool called");
+
+        let client = self
+            .accounts
+            .get(args.account.as_deref())
+            .map_err(ErrorData::from)?;
+
+        let folder_id = client
+            .resolve_folder_unlisted(&args.folder)
+            .await
+            .map_err(ErrorData::from)?;
+
+        let resolved_parent = match args.new_parent.as_deref() {
+            None => None,
+            Some(p) if p.trim().is_empty() => Some(String::new()),
+            Some(p) => Some(
+                client
+                    .resolve_folder_unlisted(p)
+                    .await
+                    .map_err(ErrorData::from)?,
+            ),
+        };
+        let parent_change = match resolved_parent.as_deref() {
+            None => ParentChange::Keep,
+            Some("") => ParentChange::MoveToRoot,
+            Some(id) => ParentChange::MoveUnder(id),
+        };
+
+        client
+            .rename_folder(&folder_id, args.new_name.as_deref(), parent_change)
+            .await
+            .map_err(ErrorData::from)?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Folder '{}' updated",
+            args.folder
+        ))]))
+    }
+
+    #[tool(
+        description = "Delete an empty, non-special-role mail folder. Refuses folders that still contain emails (such as Archive) or have a system role, and requires 'confirm_name' matching the exact folder name."
+    )]
+    pub async fn mail_folder_delete(
+        &self,
+        Parameters(args): Parameters<FolderDeleteArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.rate_limiters.check("mail_folder_delete")?;
+        tracing::info!(event = "mail_folder_delete", account = ?args.account, folder = %args.folder, "Tool called");
+
+        let client = self
+            .accounts
+            .get(args.account.as_deref())
+            .map_err(ErrorData::from)?;
+
+        let deleted_name = client
+            .delete_folder(&args.folder, &args.confirm_name)
+            .await
+            .map_err(ErrorData::from)?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Folder '{deleted_name}' deleted"
         ))]))
     }
 
