@@ -78,11 +78,15 @@ impl JmapClient {
             .ids(ids.iter().map(String::as_str))
             .properties([
                 email::Property::Id,
+                email::Property::ThreadId,
                 email::Property::Subject,
                 email::Property::From,
                 email::Property::To,
+                email::Property::Cc,
                 email::Property::ReceivedAt,
                 email::Property::Keywords,
+                email::Property::HasAttachment,
+                email::Property::MailboxIds,
                 email::Property::Preview,
             ]);
         let response = request
@@ -130,12 +134,16 @@ mod tests {
     fn summary(id: &str) -> EmailSummary {
         EmailSummary {
             id: id.into(),
+            thread_id: Some("t1".into()),
             subject: Some("Re: Plans".into()),
             from: vec!["Ada <ada@example.org>".into()],
             to: vec!["bob@example.org".into()],
+            cc: vec![],
             received_at: Some(1_700_000_000),
             is_unread: false,
             is_flagged: false,
+            has_attachment: false,
+            mailbox_ids: vec!["mb1".into()],
             preview: Some("See you at noon".into()),
         }
     }

@@ -1,4 +1,4 @@
-use crate::jmap::mail::{ComposeEmail, SearchFilters};
+use crate::jmap::mail::{ComposeEmail, GetEmailOptions, SearchFilters};
 use crate::jmap::thread;
 use crate::mcp::StalwartMcp;
 use rmcp::handler::server::wrapper::Parameters;
@@ -75,6 +75,16 @@ pub struct GetEmailArgs {
     pub account: Option<String>,
     /// The email message ID to retrieve
     pub id: String,
+    /// Include raw HTML body in the response (default: false; text_body always provides clean plain text, converting HTML-only emails automatically)
+    #[serde(default)]
+    pub include_html: bool,
+    /// Include inline signature/embedded image attachments in the attachments list (default: false)
+    #[serde(default)]
+    pub include_inline_attachments: bool,
+    /// Cap text_body length at this many characters (applied after HTML-to-text conversion; sets body_truncated when cut)
+    pub max_body_chars: Option<usize>,
+    /// Expand attached message/rfc822 emails one level to list their nested attachments (default: true)
+    pub expand_attached_emails: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -400,7 +410,16 @@ impl StalwartMcp {
             .get(args.account.as_deref())
             .map_err(ErrorData::from)?;
 
-        let email = client.get_email(&args.id).await.map_err(ErrorData::from)?;
+        let opts = GetEmailOptions {
+            include_html: args.include_html,
+            include_inline_attachments: args.include_inline_attachments,
+            max_body_chars: args.max_body_chars,
+            expand_attached_emails: args.expand_attached_emails.unwrap_or(true),
+        };
+        let email = client
+            .get_email_with_options(&args.id, &opts)
+            .await
+            .map_err(ErrorData::from)?;
 
         let json = serde_json::to_string_pretty(&email)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;

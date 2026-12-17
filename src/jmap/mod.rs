@@ -7,6 +7,7 @@ pub mod sender_list;
 pub mod sieve;
 pub mod spam_filter;
 pub mod spam_samples;
+pub mod text;
 pub mod thread;
 
 use crate::config::AccountConfig;
