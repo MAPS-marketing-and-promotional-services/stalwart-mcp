@@ -43,6 +43,9 @@ pub struct AccountConfig {
     /// only from a config file the current user alone can write.
     #[serde(default)]
     pub password_command: Option<Vec<String>>,
+    /// Default From identity email address when `from` is omitted on draft/send.
+    #[serde(default)]
+    pub default_from: Option<String>,
 }
 
 /// Where an account's password comes from.
@@ -741,6 +744,7 @@ mod tests {
                 "/bin/sh".into(),
                 script.to_string_lossy().into_owned(),
             ]),
+            default_from: None,
         };
         let secret = account.resolve_password().await.expect("password");
         assert_eq!(secret.expose(), FAKE);
@@ -776,6 +780,7 @@ mod tests {
             username: "user@example.com".into(),
             password_env: None,
             password_command: Some(argv.to_vec()),
+            default_from: None,
         };
         let err = account
             .resolve_password_with_timeout(Duration::from_secs(10))

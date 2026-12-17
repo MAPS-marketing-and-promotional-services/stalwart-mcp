@@ -257,6 +257,7 @@ pub(crate) mod test_support {
             username: "test".into(),
             password_env: None,
             password_command: Some(echo.map(String::from).to_vec()),
+            default_from: None,
         };
         let accounts = AccountManager::connect_all(&[account], None)
             .await
