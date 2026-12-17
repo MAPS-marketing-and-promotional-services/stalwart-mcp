@@ -54,6 +54,7 @@ impl RateLimiters {
         limiters.insert("mail_search", TokenBucket::new(30));
         limiters.insert("mail_get", TokenBucket::new(60));
         limiters.insert("mail_get_batch", TokenBucket::new(30));
+        limiters.insert("mail_download_attachment", TokenBucket::new(30));
         limiters.insert("mail_get_thread", TokenBucket::new(60));
         limiters.insert("mail_flag", TokenBucket::new(30));
         limiters.insert("mail_move", TokenBucket::new(30));

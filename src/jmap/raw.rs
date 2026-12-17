@@ -36,42 +36,70 @@ impl std::fmt::Debug for RawJmap {
     }
 }
 
-/// Reject a declared `Content-Length` above [`MAX_RESPONSE_BYTES`].
-fn check_content_length(method: &str, length: Option<u64>) -> Result<(), AppError> {
+/// Reject a declared `Content-Length` above `max_bytes`.
+fn check_content_length_with_cap(
+    method: &str,
+    length: Option<u64>,
+    max_bytes: usize,
+) -> Result<(), AppError> {
     match length {
-        Some(n) if n > MAX_RESPONSE_BYTES as u64 => Err(too_large(method)),
+        Some(n) if n > max_bytes as u64 => Err(too_large_with_cap(method, max_bytes)),
         _ => Ok(()),
     }
 }
 
-/// Append `chunk` to `body` unless that takes it past [`MAX_RESPONSE_BYTES`].
-fn push_capped(method: &str, body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), AppError> {
-    if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-        return Err(too_large(method));
+/// Append `chunk` to `body` unless that takes it past `max_bytes`.
+fn push_capped_with_cap(
+    method: &str,
+    body: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> Result<(), AppError> {
+    if body.len() + chunk.len() > max_bytes {
+        return Err(too_large_with_cap(method, max_bytes));
     }
     body.extend_from_slice(chunk);
     Ok(())
 }
 
-fn too_large(method: &str) -> AppError {
-    AppError::JmapRequest(format!(
-        "{method} response exceeds {MAX_RESPONSE_BYTES} bytes"
-    ))
+fn too_large_with_cap(method: &str, max_bytes: usize) -> AppError {
+    AppError::JmapRequest(format!("{method} response exceeds {max_bytes} bytes"))
+}
+
+/// Reject a declared `Content-Length` above [`MAX_RESPONSE_BYTES`].
+#[cfg(test)]
+fn check_content_length(method: &str, length: Option<u64>) -> Result<(), AppError> {
+    check_content_length_with_cap(method, length, MAX_RESPONSE_BYTES)
+}
+
+/// Append `chunk` to `body` unless that takes it past [`MAX_RESPONSE_BYTES`].
+#[cfg(test)]
+fn push_capped(method: &str, body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), AppError> {
+    push_capped_with_cap(method, body, chunk, MAX_RESPONSE_BYTES)
 }
 
 /// Read a response body in chunks, failing once it exceeds [`MAX_RESPONSE_BYTES`].
 pub(crate) async fn read_body_capped(
     method: &str,
-    mut response: reqwest::Response,
+    response: reqwest::Response,
 ) -> Result<Vec<u8>, AppError> {
-    check_content_length(method, response.content_length())?;
+    read_body_with_cap(method, response, MAX_RESPONSE_BYTES).await
+}
+
+/// Read a response body in chunks, failing once it exceeds `max_bytes`.
+pub(crate) async fn read_body_with_cap(
+    method: &str,
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, AppError> {
+    check_content_length_with_cap(method, response.content_length(), max_bytes)?;
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|e| AppError::JmapRequest(format!("{method} response body failed: {e}")))?
     {
-        push_capped(method, &mut body, &chunk)?;
+        push_capped_with_cap(method, &mut body, &chunk, max_bytes)?;
     }
     Ok(body)
 }
@@ -165,6 +193,26 @@ impl RawJmap {
         content_type: &str,
         name: &str,
     ) -> Result<Vec<u8>, AppError> {
+        self.download_capped(
+            download_template,
+            blob_id,
+            content_type,
+            name,
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    /// Download a blob through the session's `downloadUrl` template, read up
+    /// to `max_bytes`. Same origin rule and no redirects, as [`Self::upload`].
+    pub async fn download_capped(
+        &self,
+        download_template: &str,
+        blob_id: &str,
+        content_type: &str,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, AppError> {
         const WHAT: &str = "Blob download";
         let url = expand_template(
             download_template,
@@ -183,7 +231,7 @@ impl RawJmap {
             .await
             .map_err(|e| AppError::JmapRequest(format!("{WHAT} failed: {e}")))?;
         let status = response.status();
-        let body = read_body_capped(WHAT, response).await?;
+        let body = read_body_with_cap(WHAT, response, max_bytes).await?;
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(AppError::NotFound(format!("Blob {blob_id} not found")));
         }

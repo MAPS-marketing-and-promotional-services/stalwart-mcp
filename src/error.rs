@@ -37,6 +37,11 @@ pub enum AppError {
     /// (a local safety check). The reason is passed on to the MCP client.
     #[error("Refused: {0}")]
     Refused(String),
+
+    /// A local filesystem operation failed (e.g. writing a downloaded attachment).
+    /// Passed through to the MCP client so the caller can fix `save_dir` or permissions.
+    #[error("Local I/O error: {0}")]
+    LocalIo(String),
 }
 
 impl From<AppError> for ErrorData {
@@ -61,6 +66,9 @@ impl From<AppError> for ErrorData {
                 ErrorData::invalid_request(format!("Rejected by the server: {msg}"), None)
             }
             AppError::Refused(msg) => ErrorData::invalid_request(format!("Refused: {msg}"), None),
+            AppError::LocalIo(msg) => {
+                ErrorData::internal_error(format!("Local I/O error: {msg}"), None)
+            }
         }
     }
 }
