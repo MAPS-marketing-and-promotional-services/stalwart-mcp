@@ -1270,7 +1270,7 @@ impl StalwartMcp {
             .await?
         };
 
-        let new_id = client
+        let result = client
             .update_draft(&UpdateDraft {
                 id: &args.id,
                 from: args.from.as_deref(),
@@ -1287,10 +1287,17 @@ impl StalwartMcp {
             .await
             .map_err(ErrorData::from)?;
 
-        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "Draft updated. New draft ID: {new_id} (replaced {})",
-            args.id
-        ))]))
+        let msg = match result.warning {
+            Some(warning) => format!(
+                "Draft updated. New draft ID: {} (replaced {}). Warning: {warning}",
+                result.new_id, args.id
+            ),
+            None => format!(
+                "Draft updated. New draft ID: {} (replaced {})",
+                result.new_id, args.id
+            ),
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(msg)]))
     }
 
     #[tool(
