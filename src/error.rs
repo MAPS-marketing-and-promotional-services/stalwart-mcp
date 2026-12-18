@@ -42,6 +42,15 @@ pub enum AppError {
     /// Passed through to the MCP client so the caller can fix `save_dir` or permissions.
     #[error("Local I/O error: {0}")]
     LocalIo(String),
+
+    /// Upstream JMAP server rejected the request due to concurrency or rate limits
+    /// even after retries. Safe to surface so callers can pace parallel requests.
+    #[error("Upstream busy: {0}")]
+    UpstreamBusy(String),
+
+    /// Upstream JMAP request timed out.
+    #[error("Upstream request timed out")]
+    UpstreamTimeout,
 }
 
 impl From<AppError> for ErrorData {
@@ -69,6 +78,13 @@ impl From<AppError> for ErrorData {
             AppError::LocalIo(msg) => {
                 ErrorData::internal_error(format!("Local I/O error: {msg}"), None)
             }
+            AppError::UpstreamBusy(msg) => {
+                ErrorData::invalid_request(format!("Upstream server busy: {msg}"), None)
+            }
+            AppError::UpstreamTimeout => ErrorData::internal_error(
+                "Upstream JMAP request timed out; try a smaller batch or retry",
+                None,
+            ),
         }
     }
 }

@@ -1,7 +1,7 @@
 use crate::error::AppError;
-use crate::jmap::JmapClient;
 use crate::jmap::raw::parse_args;
 use crate::jmap::text::{html_to_text, strip_quoted_reply, truncate_chars};
+use crate::jmap::{JmapClient, classify_jmap_error};
 use base64::Engine;
 use jmap_client::core::query::Filter;
 use jmap_client::core::response::{
@@ -245,6 +245,10 @@ pub const DEFAULT_MAX_TOTAL_BODY_CHARS: usize = 60_000;
 pub const MAX_BATCH_IDS: usize = 100;
 /// Maximum object IDs per single JMAP `Email/get` call (Stalwart default `maxObjectsInGet` / `maxObjectsInSet`).
 pub const JMAP_MAX_OBJECTS: usize = 500;
+/// Smaller chunk size when fetching full bodies from R2-backed blob storage so
+/// each HTTP request completes well within the client timeout and interleaves
+/// cleanly across concurrent MCP processes.
+pub const JMAP_BODY_BATCH_CHUNK: usize = 5;
 
 #[derive(Debug, Default)]
 pub struct SearchFilters<'a> {
@@ -469,28 +473,30 @@ impl JmapClient {
         &self,
         search: &SearchFilters<'_>,
     ) -> Result<SearchResult<EmailSummary>, AppError> {
-        let mut request = self.client.build();
+        let query_response = self
+            .run_jmap(|| async {
+                let mut request = self.client.build();
+                let q = request
+                    .query_email()
+                    .account_id(&self.account_id)
+                    .sort([email::query::Comparator::received_at().descending()])
+                    .calculate_total(true)
+                    .limit(search.limit);
+                q.arguments().collapse_threads(search.collapse_threads);
 
-        let q = request
-            .query_email()
-            .account_id(&self.account_id)
-            .sort([email::query::Comparator::received_at().descending()])
-            .calculate_total(true)
-            .limit(search.limit);
-        q.arguments().collapse_threads(search.collapse_threads);
+                if let Some(pos) = search.offset {
+                    q.position(pos);
+                }
+                if let Some(filter) = build_search_filter(search) {
+                    q.filter(filter);
+                }
 
-        if let Some(pos) = search.offset {
-            q.position(pos);
-        }
-
-        if let Some(filter) = build_search_filter(search) {
-            q.filter(filter);
-        }
-
-        let query_response = request
-            .send_query_email()
-            .await
-            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+                request
+                    .send_query_email()
+                    .await
+                    .map_err(classify_jmap_error)
+            })
+            .await?;
 
         let total = query_response.total();
         let position = usize::try_from(query_response.position()).unwrap_or(0);
@@ -504,29 +510,30 @@ impl JmapClient {
             });
         }
 
-        let mut request = self.client.build();
-        request
-            .get_email()
-            .account_id(&self.account_id)
-            .ids(ids.iter().map(String::as_str))
-            .properties([
-                email::Property::Id,
-                email::Property::ThreadId,
-                email::Property::Subject,
-                email::Property::From,
-                email::Property::To,
-                email::Property::Cc,
-                email::Property::ReceivedAt,
-                email::Property::Keywords,
-                email::Property::HasAttachment,
-                email::Property::MailboxIds,
-                email::Property::Preview,
-            ]);
+        let response = self
+            .run_jmap(|| async {
+                let mut request = self.client.build();
+                request
+                    .get_email()
+                    .account_id(&self.account_id)
+                    .ids(ids.iter().map(String::as_str))
+                    .properties([
+                        email::Property::Id,
+                        email::Property::ThreadId,
+                        email::Property::Subject,
+                        email::Property::From,
+                        email::Property::To,
+                        email::Property::Cc,
+                        email::Property::ReceivedAt,
+                        email::Property::Keywords,
+                        email::Property::HasAttachment,
+                        email::Property::MailboxIds,
+                        email::Property::Preview,
+                    ]);
 
-        let response = request
-            .send_get_email()
-            .await
-            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+                request.send_get_email().await.map_err(classify_jmap_error)
+            })
+            .await?;
 
         let mut by_id: HashMap<String, EmailSummary> = response
             .list()
@@ -604,7 +611,12 @@ impl JmapClient {
         let mut not_found: Vec<String> = Vec::new();
         let mut all_blob_ids: Vec<String> = Vec::new();
 
-        for chunk in ids.chunks(JMAP_MAX_OBJECTS) {
+        let chunk_size = if opts.include_bodies {
+            JMAP_BODY_BATCH_CHUNK
+        } else {
+            JMAP_MAX_OBJECTS
+        };
+        for chunk in ids.chunks(chunk_size) {
             let mut props = vec![
                 email::Property::Id,
                 email::Property::ThreadId,
@@ -627,20 +639,23 @@ impl JmapClient {
                 props.push(email::Property::HtmlBody);
             }
 
-            let mut request = self.client.build();
-            let get = request
-                .get_email()
-                .account_id(&self.account_id)
-                .ids(chunk.iter().map(String::as_str))
-                .properties(props);
-            if opts.include_bodies {
-                get.arguments().fetch_all_body_values(true);
-            }
-
-            let response = request
-                .send_get_email()
-                .await
-                .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+            let response = self
+                .run_jmap(|| {
+                    let props = props.clone();
+                    async move {
+                        let mut request = self.client.build();
+                        let get = request
+                            .get_email()
+                            .account_id(&self.account_id)
+                            .ids(chunk.iter().map(String::as_str))
+                            .properties(props);
+                        if opts.include_bodies {
+                            get.arguments().fetch_all_body_values(true);
+                        }
+                        request.send_get_email().await.map_err(classify_jmap_error)
+                    }
+                })
+                .await?;
 
             not_found.extend(response.not_found().iter().cloned());
 
@@ -1131,37 +1146,38 @@ impl JmapClient {
         email_id: &str,
         opts: &GetEmailOptions,
     ) -> Result<EmailDetail, AppError> {
-        let mut request = self.client.build();
-
-        request
-            .get_email()
-            .account_id(&self.account_id)
-            .ids([email_id])
-            .properties([
-                email::Property::Id,
-                email::Property::ThreadId,
-                email::Property::MessageId,
-                email::Property::InReplyTo,
-                email::Property::References,
-                email::Property::MailboxIds,
-                email::Property::Subject,
-                email::Property::From,
-                email::Property::To,
-                email::Property::Cc,
-                email::Property::Bcc,
-                email::Property::ReceivedAt,
-                email::Property::Keywords,
-                email::Property::BodyValues,
-                email::Property::TextBody,
-                email::Property::HtmlBody,
-                email::Property::Attachments,
-            ])
-            .arguments()
-            .fetch_all_body_values(true);
-
-        let (response, spam_headers) =
-            tokio::join!(request.send_get_email(), self.get_spam_headers(email_id));
-        let response = response.map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let response = self
+            .run_jmap(|| async {
+                let mut request = self.client.build();
+                request
+                    .get_email()
+                    .account_id(&self.account_id)
+                    .ids([email_id])
+                    .properties([
+                        email::Property::Id,
+                        email::Property::ThreadId,
+                        email::Property::MessageId,
+                        email::Property::InReplyTo,
+                        email::Property::References,
+                        email::Property::MailboxIds,
+                        email::Property::Subject,
+                        email::Property::From,
+                        email::Property::To,
+                        email::Property::Cc,
+                        email::Property::Bcc,
+                        email::Property::ReceivedAt,
+                        email::Property::Keywords,
+                        email::Property::BodyValues,
+                        email::Property::TextBody,
+                        email::Property::HtmlBody,
+                        email::Property::Attachments,
+                    ])
+                    .arguments()
+                    .fetch_all_body_values(true);
+                request.send_get_email().await.map_err(classify_jmap_error)
+            })
+            .await?;
+        let spam_headers = self.get_spam_headers(email_id).await;
 
         let email = response.list().first().ok_or_else(|| {
             tracing::debug!(email_id = %email_id, "Email not found");
@@ -1328,12 +1344,15 @@ impl JmapClient {
     /// The `X-Spam-*` headers of one email (see [`EmailDetail::spam_headers`]).
     pub async fn get_spam_headers(&self, email_id: &str) -> Result<Vec<SpamHeader>, AppError> {
         let raw = self.raw()?;
-        let response = raw
-            .call(
-                &[JMAP_MAIL],
-                EMAIL_GET,
-                headers_args(raw.account_id(), email_id),
-            )
+        let response = self
+            .run_jmap(|| async {
+                raw.call(
+                    &[JMAP_MAIL],
+                    EMAIL_GET,
+                    headers_args(raw.account_id(), email_id),
+                )
+                .await
+            })
             .await?;
         parse_spam_headers(response)
     }

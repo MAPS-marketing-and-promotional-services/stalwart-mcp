@@ -19,16 +19,27 @@ use jmap_client::client::Client;
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use reqwest::redirect::Policy;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use raw::RawJmap;
 use spam_filter::SpamFilterClient;
+
+/// Timeout for JMAP API calls (large R2-backed body batches need >10s).
+const JMAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Base backoff delays for transient concurrency/rate-limit retries (~10s total).
+const RETRY_BACKOFF_MS: [u64; 4] = [500, 1500, 3000, 5000];
 
 pub struct JmapClient {
     client: Client,
     /// Shared by [`Self::raw`] and [`Self::spam_filter`]; carries the credentials.
     api_http: reqwest::Client,
+    /// Per-account in-process concurrency cap derived from the server's
+    /// `maxConcurrentRequests` capability so parallel tool calls queue locally
+    /// instead of tripping HTTP 400 limit errors.
+    concurrency: Arc<Semaphore>,
     account_id: String,
     username: String,
     default_from: Option<String>,
@@ -48,11 +59,47 @@ pub(crate) fn api_headers(headers: &HeaderMap) -> HeaderMap {
 /// 308 cannot re-post a JMAP body (with its credentials) to another host.
 pub(crate) fn api_http_client(headers: HeaderMap) -> Result<reqwest::Client, AppError> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(JMAP_REQUEST_TIMEOUT)
         .redirect(Policy::none())
         .default_headers(headers)
         .build()
         .map_err(|e| AppError::JmapConnection(format!("Failed to build JMAP HTTP client: {e}")))
+}
+
+/// Classify a `jmap-client` error into an actionable `AppError` without leaking
+/// internal URLs or credentials.
+pub(crate) fn classify_jmap_error(err: jmap_client::Error) -> AppError {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("concurrent")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("429")
+        || lower.contains("urn:ietf:params:jmap:error:limit")
+    {
+        return AppError::UpstreamBusy(
+            "Stalwart concurrent request limit reached; retry sequentially".into(),
+        );
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return AppError::UpstreamTimeout;
+    }
+    AppError::JmapRequest(msg)
+}
+
+fn is_retryable_jmap_error(err: &AppError) -> bool {
+    match err {
+        AppError::UpstreamBusy(_) => true,
+        AppError::Rejected(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("concurrent")
+                || lower.contains("too many requests")
+                || lower.contains("rate limit")
+                || lower.contains("429")
+                || lower.contains("503")
+        }
+        _ => false,
+    }
 }
 
 impl JmapClient {
@@ -78,6 +125,7 @@ impl JmapClient {
 
         let client = Client::new()
             .credentials((config.username.as_str(), password.expose()))
+            .timeout(JMAP_REQUEST_TIMEOUT)
             .follow_redirects([host])
             .connect(&config.url)
             .await
@@ -86,21 +134,68 @@ impl JmapClient {
         let account_id = client.default_account_id().to_string();
         let username = client.session().username().to_string();
         let api_http = api_http_client(api_headers(client.headers()))?;
+        let max_concurrent = client
+            .session()
+            .core_capabilities()
+            .map(|c| c.max_concurrent_requests())
+            .unwrap_or(4);
+        let permits = max_concurrent.saturating_sub(1).clamp(1, 8);
 
         tracing::info!(
             name = %config.name,
             url = %config.url,
             account_id = %account_id,
+            max_concurrent_requests = max_concurrent,
+            local_concurrency_permits = permits,
             "Connected to Stalwart via JMAP"
         );
 
         Ok(Self {
             client,
             api_http,
+            concurrency: Arc::new(Semaphore::new(permits)),
             account_id,
             username,
             default_from: config.default_from.clone(),
         })
+    }
+
+    /// Execute a JMAP call under the per-account concurrency semaphore with
+    /// jittered retry on transient concurrency/rate-limit rejections.
+    pub(crate) async fn run_jmap<T, F, Fut>(&self, mut op: F) -> Result<T, AppError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, AppError>>,
+    {
+        let mut attempt = 0usize;
+        loop {
+            let result = {
+                let _permit =
+                    self.concurrency.acquire().await.map_err(|_| {
+                        AppError::JmapRequest("concurrency semaphore closed".into())
+                    })?;
+                op().await
+            };
+            match result {
+                Ok(val) => return Ok(val),
+                Err(err) if is_retryable_jmap_error(&err) => {
+                    let Some(&base_ms) = RETRY_BACKOFF_MS.get(attempt) else {
+                        return Err(err);
+                    };
+                    attempt += 1;
+                    let jitter: u64 = rand::random::<u64>() % 150;
+                    let delay = Duration::from_millis(base_ms + jitter);
+                    tracing::warn!(
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "Transient JMAP limit error; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     pub fn account_id(&self) -> &str {

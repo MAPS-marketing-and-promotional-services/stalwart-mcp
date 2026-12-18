@@ -6,8 +6,8 @@
 //! in `notFound`; `emailIds` come in the server's own order, which is kept.
 
 use crate::error::AppError;
-use crate::jmap::JmapClient;
 use crate::jmap::mail::{HydrateOptions, HydratedMessage};
+use crate::jmap::{JmapClient, classify_jmap_error};
 use jmap_client::email;
 use serde::Serialize;
 
@@ -98,23 +98,29 @@ impl JmapClient {
         .await
     }
 
-    /// The thread of message `email_id`, with pagination and optional hydration.
+    /// The thread of message `email_or_thread_id` (accepts either an email ID
+    /// or a thread ID directly), with pagination and optional hydration.
     pub async fn get_thread_with_options(
         &self,
-        email_id: &str,
+        email_or_thread_id: &str,
         opts: &ThreadOptions,
     ) -> Result<ThreadView, AppError> {
-        let thread_id = self.thread_id_of(email_id).await?;
+        let thread_id = match self.thread_id_of(email_or_thread_id).await {
+            Ok(tid) => tid,
+            Err(AppError::NotFound(_)) => email_or_thread_id.to_string(),
+            Err(err) => return Err(err),
+        };
 
-        let mut request = self.client.build();
-        request
-            .get_thread()
-            .account_id(&self.account_id)
-            .ids([thread_id.as_str()]);
-        let response = request
-            .send_get_thread()
-            .await
-            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let response = self
+            .run_jmap(|| async {
+                let mut request = self.client.build();
+                request
+                    .get_thread()
+                    .account_id(&self.account_id)
+                    .ids([thread_id.as_str()]);
+                request.send_get_thread().await.map_err(classify_jmap_error)
+            })
+            .await?;
         let all_ids: Vec<String> = response
             .list()
             .first()
@@ -137,16 +143,17 @@ impl JmapClient {
     }
 
     async fn thread_id_of(&self, email_id: &str) -> Result<String, AppError> {
-        let mut request = self.client.build();
-        request
-            .get_email()
-            .account_id(&self.account_id)
-            .ids([email_id])
-            .properties([email::Property::Id, email::Property::ThreadId]);
-        let response = request
-            .send_get_email()
-            .await
-            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let response = self
+            .run_jmap(|| async {
+                let mut request = self.client.build();
+                request
+                    .get_email()
+                    .account_id(&self.account_id)
+                    .ids([email_id])
+                    .properties([email::Property::Id, email::Property::ThreadId]);
+                request.send_get_email().await.map_err(classify_jmap_error)
+            })
+            .await?;
         response
             .list()
             .first()
