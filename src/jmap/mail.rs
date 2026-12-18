@@ -355,6 +355,15 @@ pub struct ComposeEmail<'a> {
     pub references: &'a [String],
 }
 
+/// Result of replacing an existing draft with updated fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateDraftResult {
+    pub new_id: String,
+    /// Present when the replacement draft was created, but the superseded draft
+    /// could not be removed or was already modified/sent concurrently.
+    pub warning: Option<String>,
+}
+
 /// Partial update for an existing draft. Omitted fields preserve the existing
 /// draft's values; `html_body: Some("")` explicitly clears the HTML part.
 #[derive(Debug, Default)]
@@ -977,8 +986,14 @@ impl JmapClient {
     ///
     /// Because JMAP Email bodies, headers, and attachments are immutable (RFC 8621),
     /// this verifies the target carries `$draft`, creates the replacement draft first,
-    /// and only destroys the old draft once the replacement is persisted.
-    pub async fn update_draft(&self, patch: &UpdateDraft<'_>) -> Result<String, AppError> {
+    /// and re-verifies `$draft` on the original right before destroying it. Avoids
+    /// account-wide `ifInState` so unrelated incoming mail does not abort draft edits,
+    /// and returns `Ok` with a warning if post-create cleanup fails so agents do not
+    /// retry and create duplicate drafts.
+    pub async fn update_draft(
+        &self,
+        patch: &UpdateDraft<'_>,
+    ) -> Result<UpdateDraftResult, AppError> {
         let mut request = self.client.build();
         request
             .get_email()
@@ -1006,7 +1021,6 @@ impl JmapClient {
             .send_get_email()
             .await
             .map_err(|e| AppError::JmapRequest(e.to_string()))?;
-        let expected_state = response.state().to_string();
         let existing = response
             .list()
             .first()
@@ -1137,7 +1151,6 @@ impl JmapClient {
 
         let mut create_req = self.client.build();
         let create_set = create_req.set_email().account_id(&self.account_id);
-        create_set.if_in_state(&expected_state);
         let email = create_set.create();
         fill_email_fields(
             email,
@@ -1152,28 +1165,58 @@ impl JmapClient {
             .send_set_email()
             .await
             .map_err(|e| AppError::JmapRequest(e.to_string()))?;
-        let post_create_state = create_resp.new_state().to_string();
         let new_id = created_email_id(&mut create_resp, &create_id)?;
 
-        // Destroy the superseded draft only if the Email store state has not changed
-        // since our replacement create (prevents deleting a draft that was concurrently sent).
-        let mut destroy_req = self.client.build();
-        let destroy_set = destroy_req.set_email().account_id(&self.account_id);
-        destroy_set.if_in_state(&post_create_state);
-        destroy_set.destroy([patch.id]);
-        let destroy_result = destroy_req
-            .send_set_email()
-            .await
-            .map_err(|e| AppError::JmapRequest(e.to_string()))
-            .and_then(|mut resp| destroyed_count(&mut resp));
-        if let Err(cleanup) = destroy_result {
-            return Err(AppError::JmapRequest(format!(
-                "Updated draft created (ID: {new_id}), but old draft {} could not be removed (possibly modified concurrently): {cleanup}",
+        // Re-verify the superseded email is still a $draft immediately before destroying
+        // it, and guard only that destroy with ifInState from the recheck so a concurrently
+        // sent message can never be deleted. Never use ifInState on create (unrelated mail
+        // arrivals should not fail draft edits), and always return Ok with new_id + warning
+        // if cleanup cannot run so cold-start agents do not retry and duplicate the draft.
+        let mut recheck_req = self.client.build();
+        recheck_req
+            .get_email()
+            .account_id(&self.account_id)
+            .ids([patch.id])
+            .properties([email::Property::Id, email::Property::Keywords]);
+        let warning = match recheck_req.send_get_email().await {
+            Err(e) => Some(format!(
+                "Could not re-verify old draft {} before cleanup ({e}); old draft left intact. Do not retry.",
                 patch.id
-            )));
-        }
+            )),
+            Ok(recheck_resp) => {
+                let recheck_state = recheck_resp.state().to_string();
+                match recheck_resp.list().first() {
+                    None => Some(format!(
+                        "Original draft {} was already removed or replaced concurrently.",
+                        patch.id
+                    )),
+                    Some(old_email) if !old_email.keywords().contains(&"$draft") => Some(format!(
+                        "Original email {} is no longer a draft (possibly sent concurrently) and was kept intact.",
+                        patch.id
+                    )),
+                    Some(_) => {
+                        let mut destroy_req = self.client.build();
+                        let destroy_set = destroy_req.set_email().account_id(&self.account_id);
+                        destroy_set.if_in_state(&recheck_state);
+                        destroy_set.destroy([patch.id]);
+                        let destroy_res = destroy_req
+                            .send_set_email()
+                            .await
+                            .map_err(classify_jmap_error)
+                            .and_then(|mut resp| destroyed_count(&mut resp));
+                        match destroy_res {
+                            Ok(_) => None,
+                            Err(cleanup) => Some(format!(
+                                "Old draft {} could not be removed (possibly modified concurrently: {cleanup}); do not retry.",
+                                patch.id
+                            )),
+                        }
+                    }
+                }
+            }
+        };
 
-        Ok(new_id)
+        Ok(UpdateDraftResult { new_id, warning })
     }
 
     /// Send an email via EmailSubmission and return the server id of the copy
@@ -1266,14 +1309,16 @@ impl JmapClient {
             )));
         }
 
-        let sender = if let Some(from) = explicit_from {
-            self.sender(from, true).await?
-        } else if let Some(draft_from) = email
+        let draft_from = email
             .from()
             .and_then(|addrs| addrs.first())
-            .map(|a| a.email())
-        {
-            self.sender(draft_from, true).await?
+            .map(|a| a.email());
+        let sender = if let Some(from) = explicit_from {
+            let resolved = self.sender(from, true).await?;
+            validate_send_draft_from(draft_from, resolved.address.email())?;
+            resolved
+        } else if let Some(df) = draft_from {
+            self.sender(df, true).await?
         } else {
             let preferred = self.default_from().unwrap_or(self.username());
             self.sender(preferred, false).await?
@@ -2057,6 +2102,17 @@ fn pick_identity<'a>(
 struct Sender {
     identity_id: String,
     address: email::EmailAddress,
+}
+
+fn validate_send_draft_from(draft_from: Option<&str>, resolved_from: &str) -> Result<(), AppError> {
+    if let Some(df) = draft_from
+        && !df.eq_ignore_ascii_case(resolved_from)
+    {
+        return Err(AppError::Refused(format!(
+            "Draft From header ({df}) does not match requested 'from' ({resolved_from}); update the draft with mail_update_draft first"
+        )));
+    }
+    Ok(())
 }
 
 fn bare_addresses(addrs: Option<&[email::EmailAddress]>) -> Vec<String> {
@@ -3069,5 +3125,18 @@ mod enrichment_tests {
         assert_eq!(part.content_type(), Some("image/png"));
         assert_eq!(part.content_disposition(), Some("inline"));
         assert_eq!(part.content_id(), Some("logo@maps"));
+    }
+
+    #[test]
+    fn validate_send_draft_from_refuses_header_mismatch() {
+        assert!(validate_send_draft_from(None, "nat@mapsww-asia.com").is_ok());
+        assert!(
+            validate_send_draft_from(Some("Nat@mapsww-asia.com"), "nat@mapsww-asia.com").is_ok()
+        );
+        let err =
+            validate_send_draft_from(Some("nat@mailtest.binadasar.com"), "nat@mapsww-asia.com")
+                .unwrap_err();
+        assert!(matches!(err, AppError::Refused(_)));
+        assert!(err.to_string().contains("mail_update_draft"));
     }
 }
