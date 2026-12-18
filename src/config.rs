@@ -175,6 +175,12 @@ pub struct Capabilities {
     /// validating scripts is always allowed. Default: false.
     #[serde(default)]
     pub sieve: bool,
+    /// Optional allowlist of local directory roots for stdio attachment uploads
+    /// (`file_path`) and custom download destinations (`save_dir`). When empty,
+    /// uploads deny sensitive secret paths by default and downloads are confined
+    /// to the default cache directory.
+    #[serde(default)]
+    pub attachment_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
