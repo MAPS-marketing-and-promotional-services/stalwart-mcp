@@ -63,6 +63,7 @@ impl RateLimiters {
         limiters.insert("mail_folder_rename", TokenBucket::new(10));
         limiters.insert("mail_folder_delete", TokenBucket::new(10));
         limiters.insert("mail_draft", TokenBucket::new(10));
+        limiters.insert("mail_update_draft", TokenBucket::new(10));
         limiters.insert("mail_send", TokenBucket::new(5));
         limiters.insert("mail_send_draft", TokenBucket::new(5));
         limiters.insert("mail_bulk_junk", TokenBucket::new(10));

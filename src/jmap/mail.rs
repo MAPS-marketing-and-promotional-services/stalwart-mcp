@@ -321,11 +321,13 @@ pub struct BatchEmailResult {
 }
 
 /// An already-uploaded blob to attach to a draft or outgoing email.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ComposeAttachment {
     pub blob_id: String,
     pub name: String,
     pub content_type: String,
+    pub disposition: Option<String>,
+    pub cid: Option<String>,
 }
 
 /// Threading and recipient metadata extracted from a message being replied to.
@@ -351,6 +353,23 @@ pub struct ComposeEmail<'a> {
     pub attachments: &'a [ComposeAttachment],
     pub in_reply_to: Option<&'a str>,
     pub references: &'a [String],
+}
+
+/// Partial update for an existing draft. Omitted fields preserve the existing
+/// draft's values; `html_body: Some("")` explicitly clears the HTML part.
+#[derive(Debug, Default)]
+pub struct UpdateDraft<'a> {
+    pub id: &'a str,
+    pub from: Option<&'a str>,
+    pub to: Option<&'a [String]>,
+    pub cc: Option<&'a [String]>,
+    pub bcc: Option<&'a [String]>,
+    pub subject: Option<&'a str>,
+    pub body: Option<&'a str>,
+    pub html_body: Option<&'a str>,
+    pub add_attachments: &'a [ComposeAttachment],
+    pub remove_attachments: &'a [String],
+    pub clear_attachments: bool,
 }
 
 impl JmapClient {
@@ -939,7 +958,7 @@ impl JmapClient {
         let email = request.set_email().account_id(&self.account_id).create();
         fill_email_fields(
             email,
-            &drafts_id,
+            &[drafts_id.as_str()],
             &["$draft", "$seen"],
             sender.address,
             compose,
@@ -952,6 +971,209 @@ impl JmapClient {
             .map_err(|e| AppError::JmapRequest(e.to_string()))?;
 
         created_email_id(&mut response, &create_id)
+    }
+
+    /// Replace an existing draft with updated fields and return the new server id.
+    ///
+    /// Because JMAP Email bodies, headers, and attachments are immutable (RFC 8621),
+    /// this verifies the target carries `$draft`, creates the replacement draft first,
+    /// and only destroys the old draft once the replacement is persisted.
+    pub async fn update_draft(&self, patch: &UpdateDraft<'_>) -> Result<String, AppError> {
+        let mut request = self.client.build();
+        request
+            .get_email()
+            .account_id(&self.account_id)
+            .ids([patch.id])
+            .properties([
+                email::Property::Id,
+                email::Property::Keywords,
+                email::Property::MailboxIds,
+                email::Property::From,
+                email::Property::To,
+                email::Property::Cc,
+                email::Property::Bcc,
+                email::Property::Subject,
+                email::Property::InReplyTo,
+                email::Property::References,
+                email::Property::TextBody,
+                email::Property::HtmlBody,
+                email::Property::BodyValues,
+                email::Property::Attachments,
+            ])
+            .arguments()
+            .fetch_all_body_values(true);
+        let response = request
+            .send_get_email()
+            .await
+            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let expected_state = response.state().to_string();
+        let existing = response
+            .list()
+            .first()
+            .ok_or_else(|| AppError::NotFound(format!("Draft {} not found", patch.id)))?;
+
+        if !existing.keywords().contains(&"$draft") {
+            return Err(AppError::Refused(format!(
+                "Email {} is not a draft (missing $draft keyword); refusing to update",
+                patch.id
+            )));
+        }
+
+        let sender = if let Some(from) = patch.from {
+            self.sender(from, true).await?
+        } else if let Some(draft_from) = existing
+            .from()
+            .and_then(|addrs| addrs.first())
+            .map(|a| a.email())
+        {
+            self.sender(draft_from, true).await?
+        } else {
+            let preferred = self.default_from().unwrap_or(self.username());
+            self.sender(preferred, false).await?
+        };
+
+        let to = patch
+            .to
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| bare_addresses(existing.to()));
+        let cc = patch
+            .cc
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| bare_addresses(existing.cc()));
+        let bcc = patch
+            .bcc
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| bare_addresses(existing.bcc()));
+        let subject = patch
+            .subject
+            .map(str::to_string)
+            .unwrap_or_else(|| existing.subject().unwrap_or_default().to_string());
+
+        let (existing_text, existing_html) = extract_clean_text_body(existing);
+        let html_body = merge_draft_html_body(existing_html, patch.body.is_some(), patch.html_body);
+        let body = match patch.body {
+            Some(b) => b.to_string(),
+            None => existing_text
+                .unwrap_or_else(|| html_body.as_deref().map(html_to_text).unwrap_or_default()),
+        };
+
+        let in_reply_to = existing.in_reply_to().and_then(|v| v.first()).cloned();
+        let references: Vec<String> = existing
+            .references()
+            .map(|r| r.to_vec())
+            .unwrap_or_default();
+
+        let existing_attachments: Vec<ComposeAttachment> = existing
+            .attachments()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|part| {
+                let blob_id = part.blob_id()?.to_string();
+                let name = part.name().unwrap_or("attachment").to_string();
+                let content_type = part
+                    .content_type()
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let disposition = part.content_disposition().map(str::to_string);
+                let cid = part.content_id().map(str::to_string);
+                Some(ComposeAttachment {
+                    blob_id,
+                    name,
+                    content_type,
+                    disposition,
+                    cid,
+                })
+            })
+            .collect();
+
+        let attachments = merge_draft_attachments(
+            existing_attachments,
+            patch.remove_attachments,
+            patch.clear_attachments,
+            patch.add_attachments,
+        )?;
+
+        let mut mailbox_ids: Vec<String> = existing
+            .mailbox_ids()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if mailbox_ids.is_empty() {
+            let drafts_id = self
+                .resolve_special_mailbox("Drafts")
+                .await?
+                .ok_or_else(|| AppError::NotFound("Drafts mailbox not found".into()))?;
+            mailbox_ids.push(drafts_id);
+        }
+        let mailbox_id_refs: Vec<&str> = mailbox_ids.iter().map(String::as_str).collect();
+
+        let mut keywords: Vec<String> = existing
+            .keywords()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if !keywords.iter().any(|k| k == "$draft") {
+            keywords.push("$draft".to_string());
+        }
+        if !keywords.iter().any(|k| k == "$seen") {
+            keywords.push("$seen".to_string());
+        }
+        let keyword_refs: Vec<&str> = keywords.iter().map(String::as_str).collect();
+
+        let from_email = sender.address.email().to_string();
+        let compose = ComposeEmail {
+            from: &from_email,
+            from_explicit: true,
+            to: &to,
+            cc: &cc,
+            bcc: &bcc,
+            subject: &subject,
+            body: &body,
+            html_body: html_body.as_deref(),
+            attachments: &attachments,
+            in_reply_to: in_reply_to.as_deref(),
+            references: &references,
+        };
+
+        let mut create_req = self.client.build();
+        let create_set = create_req.set_email().account_id(&self.account_id);
+        create_set.if_in_state(&expected_state);
+        let email = create_set.create();
+        fill_email_fields(
+            email,
+            &mailbox_id_refs,
+            &keyword_refs,
+            sender.address,
+            &compose,
+        );
+        let create_id = creation_id(email.create_id())?;
+
+        let mut create_resp = create_req
+            .send_set_email()
+            .await
+            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let post_create_state = create_resp.new_state().to_string();
+        let new_id = created_email_id(&mut create_resp, &create_id)?;
+
+        // Destroy the superseded draft only if the Email store state has not changed
+        // since our replacement create (prevents deleting a draft that was concurrently sent).
+        let mut destroy_req = self.client.build();
+        let destroy_set = destroy_req.set_email().account_id(&self.account_id);
+        destroy_set.if_in_state(&post_create_state);
+        destroy_set.destroy([patch.id]);
+        let destroy_result = destroy_req
+            .send_set_email()
+            .await
+            .map_err(|e| AppError::JmapRequest(e.to_string()))
+            .and_then(|mut resp| destroyed_count(&mut resp));
+        if let Err(cleanup) = destroy_result {
+            return Err(AppError::JmapRequest(format!(
+                "Updated draft created (ID: {new_id}), but old draft {} could not be removed (possibly modified concurrently): {cleanup}",
+                patch.id
+            )));
+        }
+
+        Ok(new_id)
     }
 
     /// Send an email via EmailSubmission and return the server id of the copy
@@ -968,7 +1190,13 @@ impl JmapClient {
         let mut request = self.client.build();
 
         let email = request.set_email().account_id(&self.account_id).create();
-        fill_email_fields(email, &sent_id, &["$seen"], sender.address, compose);
+        fill_email_fields(
+            email,
+            &[sent_id.as_str()],
+            &["$seen"],
+            sender.address,
+            compose,
+        );
         let email_create_id = creation_id(email.create_id())?;
 
         let submission = request
@@ -1831,15 +2059,108 @@ struct Sender {
     address: email::EmailAddress,
 }
 
+fn bare_addresses(addrs: Option<&[email::EmailAddress]>) -> Vec<String> {
+    addrs
+        .unwrap_or_default()
+        .iter()
+        .map(|a| a.email().to_string())
+        .collect()
+}
+
+fn merge_draft_html_body(
+    existing_html: Option<String>,
+    body_replaced: bool,
+    patch_html: Option<&str>,
+) -> Option<String> {
+    match patch_html {
+        Some("") => None,
+        Some(html) => Some(html.to_string()),
+        None if body_replaced => None,
+        None => existing_html,
+    }
+}
+
+fn merge_draft_attachments(
+    existing: Vec<ComposeAttachment>,
+    remove: &[String],
+    clear: bool,
+    added: &[ComposeAttachment],
+) -> Result<Vec<ComposeAttachment>, AppError> {
+    let mut kept = if clear {
+        Vec::new()
+    } else if !remove.is_empty() {
+        for target in remove {
+            let found = existing
+                .iter()
+                .any(|att| att.blob_id == *target || att.name.eq_ignore_ascii_case(target));
+            if !found {
+                return Err(AppError::NotFound(format!(
+                    "Attachment '{target}' not found on draft"
+                )));
+            }
+        }
+        existing
+            .into_iter()
+            .filter(|att| {
+                !remove
+                    .iter()
+                    .any(|target| att.blob_id == *target || att.name.eq_ignore_ascii_case(target))
+            })
+            .collect()
+    } else {
+        existing
+    };
+
+    kept.extend(added.iter().cloned());
+    Ok(kept)
+}
+
+fn compose_attachment_to_part(att: &ComposeAttachment) -> email::EmailBodyPart<jmap_client::Get> {
+    if att.disposition.is_some() {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "blobId".into(),
+            serde_json::Value::String(att.blob_id.clone()),
+        );
+        obj.insert("name".into(), serde_json::Value::String(att.name.clone()));
+        obj.insert(
+            "type".into(),
+            serde_json::Value::String(att.content_type.clone()),
+        );
+        if let Some(ref disp) = att.disposition {
+            obj.insert(
+                "disposition".into(),
+                serde_json::Value::String(disp.clone()),
+            );
+        }
+        if let Some(ref cid) = att.cid {
+            obj.insert("cid".into(), serde_json::Value::String(cid.clone()));
+        }
+        if let Ok(part) = serde_json::from_value::<email::EmailBodyPart<jmap_client::Get>>(
+            serde_json::Value::Object(obj),
+        ) {
+            return part;
+        }
+    }
+    let mut part = email::EmailBodyPart::new()
+        .blob_id(att.blob_id.as_str())
+        .name(att.name.as_str())
+        .content_type(att.content_type.as_str());
+    if let Some(cid) = att.cid.as_deref() {
+        part = part.content_id(cid);
+    }
+    part.into()
+}
+
 fn fill_email_fields(
     email: &mut email::Email<jmap_client::Set>,
-    mailbox_id: &str,
+    mailbox_ids: &[&str],
     keywords: &[&str],
     from: email::EmailAddress,
     compose: &ComposeEmail<'_>,
 ) {
     email
-        .mailbox_ids([mailbox_id])
+        .mailbox_ids(mailbox_ids.iter().copied())
         .keywords(keywords.iter().copied())
         .from([from])
         .to(compose.to.iter().map(|a| a.as_str()))
@@ -1861,12 +2182,7 @@ fn fill_email_fields(
         email.bcc(compose.bcc.iter().map(|a| a.as_str()));
     }
     for att in compose.attachments {
-        email.attachment(
-            email::EmailBodyPart::new()
-                .blob_id(att.blob_id.as_str())
-                .name(att.name.as_str())
-                .content_type(att.content_type.as_str()),
-        );
+        email.attachment(compose_attachment_to_part(att));
     }
     if let Some(irt) = compose.in_reply_to {
         email.in_reply_to([irt]);
@@ -2663,5 +2979,95 @@ mod enrichment_tests {
         assert!(msgs[0].body_truncated);
         assert_eq!(msgs[1].text_body.as_deref(), Some("01"));
         assert!(msgs[1].body_truncated);
+    }
+
+    #[test]
+    fn merge_draft_html_body_handles_preserve_clear_and_stale_drop() {
+        assert_eq!(
+            merge_draft_html_body(Some("<p>old</p>".into()), false, None).as_deref(),
+            Some("<p>old</p>")
+        );
+        assert_eq!(
+            merge_draft_html_body(Some("<p>old</p>".into()), true, None),
+            None
+        );
+        assert_eq!(
+            merge_draft_html_body(Some("<p>old</p>".into()), false, Some("")),
+            None
+        );
+        assert_eq!(
+            merge_draft_html_body(Some("<p>old</p>".into()), true, Some("<p>new</p>")).as_deref(),
+            Some("<p>new</p>")
+        );
+    }
+
+    #[test]
+    fn merge_draft_attachments_preserves_removes_and_appends() {
+        let existing = vec![
+            ComposeAttachment {
+                blob_id: "b1".into(),
+                name: "Quote.pdf".into(),
+                content_type: "application/pdf".into(),
+                disposition: Some("attachment".into()),
+                cid: None,
+            },
+            ComposeAttachment {
+                blob_id: "b2".into(),
+                name: "logo.png".into(),
+                content_type: "image/png".into(),
+                disposition: Some("inline".into()),
+                cid: Some("logo@maps".into()),
+            },
+        ];
+        let added = vec![ComposeAttachment {
+            blob_id: "b3".into(),
+            name: "Quote-v2.pdf".into(),
+            content_type: "application/pdf".into(),
+            disposition: None,
+            cid: None,
+        }];
+
+        // Remove by case-insensitive name and append new attachment; inline metadata preserved
+        let merged =
+            merge_draft_attachments(existing.clone(), &["quote.pdf".into()], false, &added)
+                .unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].blob_id, "b2");
+        assert_eq!(merged[0].disposition.as_deref(), Some("inline"));
+        assert_eq!(merged[0].cid.as_deref(), Some("logo@maps"));
+        assert_eq!(merged[1].blob_id, "b3");
+
+        // Remove by blob_id
+        let by_blob =
+            merge_draft_attachments(existing.clone(), &["b2".into()], false, &[]).unwrap();
+        assert_eq!(by_blob.len(), 1);
+        assert_eq!(by_blob[0].blob_id, "b1");
+
+        // Clear all existing then add new
+        let cleared = merge_draft_attachments(existing.clone(), &[], true, &added).unwrap();
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].blob_id, "b3");
+
+        // Unknown removal target fails loudly
+        let err =
+            merge_draft_attachments(existing, &["missing.pdf".into()], false, &[]).unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)));
+    }
+
+    #[test]
+    fn compose_attachment_to_part_preserves_inline_disposition_and_cid() {
+        let att = ComposeAttachment {
+            blob_id: "b-inline".into(),
+            name: "logo.png".into(),
+            content_type: "image/png".into(),
+            disposition: Some("inline".into()),
+            cid: Some("logo@maps".into()),
+        };
+        let part = compose_attachment_to_part(&att);
+        assert_eq!(part.blob_id(), Some("b-inline"));
+        assert_eq!(part.name(), Some("logo.png"));
+        assert_eq!(part.content_type(), Some("image/png"));
+        assert_eq!(part.content_disposition(), Some("inline"));
+        assert_eq!(part.content_id(), Some("logo@maps"));
     }
 }

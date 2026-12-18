@@ -65,6 +65,7 @@ pub const TOOL_SCOPES: &[(&str, Scope)] = &[
     ("mail_folder_rename", Scope::Modify),
     ("mail_folder_delete", Scope::Modify),
     ("mail_draft", Scope::Modify),
+    ("mail_update_draft", Scope::Modify),
     ("mail_bulk_read", Scope::Modify),
     ("mail_bulk_junk", Scope::Modify),
     ("mail_bulk_delete", Scope::Modify),
