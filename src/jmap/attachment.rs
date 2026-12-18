@@ -171,6 +171,195 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Effective download byte cap for `mode`, ensuring oversized inline modes
+/// fail before downloading bytes from the server.
+pub fn effective_max_bytes(mode: DownloadMode, requested_max: usize) -> usize {
+    match mode {
+        DownloadMode::File => requested_max,
+        DownloadMode::Text => requested_max.min(MAX_INLINE_TEXT_BYTES),
+        DownloadMode::Base64 => requested_max.min(MAX_INLINE_BASE64_BYTES),
+    }
+}
+
+fn is_sensitive_path(canon: &Path) -> bool {
+    const BLOCKED_SYSTEM_ROOTS: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/root"];
+    for root in BLOCKED_SYSTEM_ROOTS {
+        if canon.starts_with(root) {
+            return true;
+        }
+    }
+    const BLOCKED_COMPONENTS: &[&str] = &[
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".config",
+        ".t3",
+        ".docker",
+        ".npmrc",
+        ".netrc",
+        ".git-credentials",
+        ".env",
+    ];
+    for comp in canon.components() {
+        if let std::path::Component::Normal(os) = comp
+            && let Some(name) = os.to_str()
+        {
+            let lower = name.to_ascii_lowercase();
+            if BLOCKED_COMPONENTS.contains(&lower.as_str()) || lower.starts_with(".env.") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validate a local `file_path` for stdio attachment upload.
+///
+/// Canonicalizes symlinks, enforces `attachment_roots` when configured, and
+/// always refuses sensitive credential/system paths.
+pub fn validate_upload_path(
+    path: &Path,
+    attachment_roots: &[PathBuf],
+) -> Result<PathBuf, AppError> {
+    let canon = std::fs::canonicalize(path).map_err(|e| {
+        AppError::Refused(format!(
+            "Cannot access attachment path '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !canon.is_file() {
+        return Err(AppError::Refused(format!(
+            "Attachment path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if is_sensitive_path(&canon) {
+        return Err(AppError::Refused(format!(
+            "Refusing to read attachment from sensitive path '{}'",
+            path.display()
+        )));
+    }
+    if !attachment_roots.is_empty() {
+        let allowed = attachment_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|cr| canon.starts_with(&cr))
+                .unwrap_or(false)
+        });
+        if !allowed {
+            return Err(AppError::Refused(format!(
+                "Attachment path '{}' is outside configured capabilities.attachment_roots",
+                path.display()
+            )));
+        }
+    }
+    Ok(canon)
+}
+
+/// Canonicalize `path` even if its leaf directories do not exist yet by
+/// canonicalizing the nearest existing ancestor and re-appending remaining
+/// normal components. Rejects `..` components.
+fn normalize_future_path(path: &Path) -> Result<PathBuf, AppError> {
+    let mut abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| AppError::LocalIo(format!("Failed to resolve current directory: {e}")))?
+            .join(path)
+    };
+    for comp in abs.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(AppError::Refused(
+                "save_dir must not contain '..' path traversal components".into(),
+            ));
+        }
+    }
+    let mut tail = Vec::new();
+    while !abs.exists() {
+        let Some(name) = abs.file_name() else {
+            return Err(AppError::Refused(
+                "save_dir has no existing ancestor directory".into(),
+            ));
+        };
+        tail.push(name.to_os_string());
+        if !abs.pop() {
+            return Err(AppError::Refused(
+                "save_dir has no existing ancestor directory".into(),
+            ));
+        }
+    }
+    let mut canon = std::fs::canonicalize(&abs).map_err(|e| {
+        AppError::Refused(format!(
+            "Cannot resolve save_dir ancestor '{}': {e}",
+            abs.display()
+        ))
+    })?;
+    for seg in tail.into_iter().rev() {
+        canon.push(seg);
+    }
+    Ok(canon)
+}
+
+/// Confine custom `save_dir` to the default cache directory or configured
+/// `attachment_roots`, preventing arbitrary filesystem writes via prompt injection.
+pub fn validate_save_dir(
+    save_dir: &Path,
+    attachment_roots: &[PathBuf],
+) -> Result<PathBuf, AppError> {
+    let normalized = normalize_future_path(save_dir)?;
+    let cache_dir = default_cache_dir();
+    ensure_private_dir(&cache_dir)?;
+
+    let mut allowed_roots = Vec::with_capacity(1 + attachment_roots.len());
+    if let Ok(canon_cache) = std::fs::canonicalize(&cache_dir) {
+        allowed_roots.push(canon_cache);
+    }
+    for root in attachment_roots {
+        if let Ok(canon_root) = std::fs::canonicalize(root) {
+            allowed_roots.push(canon_root);
+        }
+    }
+
+    if allowed_roots
+        .iter()
+        .any(|root| normalized.starts_with(root))
+    {
+        Ok(normalized)
+    } else {
+        Err(AppError::Refused(format!(
+            "save_dir '{}' must be inside the attachment cache directory or capabilities.attachment_roots",
+            save_dir.display()
+        )))
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), AppError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| AppError::LocalIo(format!("Failed to create directory: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| AppError::LocalIo(format!("Failed to set directory permissions: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Ensure `target` (even if its leaf directories do not exist yet) resolves inside
+/// `root`, catching symlinks planted beneath `root` such as `<root>/<account>`.
+fn ensure_within_root(target: &Path, root: &Path) -> Result<PathBuf, AppError> {
+    let norm_root = normalize_future_path(root)?;
+    let norm_target = normalize_future_path(target)?;
+    if !norm_target.starts_with(&norm_root) {
+        return Err(AppError::Refused(format!(
+            "Download destination '{}' resolves outside allowed root '{}'",
+            target.display(),
+            root.display()
+        )));
+    }
+    Ok(norm_target)
+}
+
 /// Write `bytes` atomically to `dest` (creating parent directories as needed).
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AppError> {
     let parent = dest
@@ -223,12 +412,18 @@ pub fn build_download_result(
 
     match mode {
         DownloadMode::File => {
-            let root = save_dir
-                .map(Path::to_path_buf)
-                .unwrap_or_else(default_cache_dir);
-            let dir = root
+            let root = match save_dir {
+                Some(dir) => dir.to_path_buf(),
+                None => {
+                    let cache = default_cache_dir();
+                    ensure_private_dir(&cache)?;
+                    cache
+                }
+            };
+            let raw_dir = root
                 .join(sanitize_segment(account_label, "default"))
                 .join(sanitize_segment(email_id, "email"));
+            let dir = ensure_within_root(&raw_dir, &root)?;
             let file_name = collision_safe_filename(
                 att.parent_email_part_id.as_deref(),
                 att.part_id.as_deref(),
@@ -487,5 +682,122 @@ mod tests {
         assert!(
             build_download_result(&att, "b1", &big, DownloadMode::Text, "nat", "m1", None).is_err()
         );
+    }
+
+    #[test]
+    fn effective_max_bytes_caps_inline_modes() {
+        assert_eq!(
+            effective_max_bytes(DownloadMode::File, DEFAULT_MAX_ATTACHMENT_BYTES),
+            DEFAULT_MAX_ATTACHMENT_BYTES
+        );
+        assert_eq!(
+            effective_max_bytes(DownloadMode::Text, DEFAULT_MAX_ATTACHMENT_BYTES),
+            MAX_INLINE_TEXT_BYTES
+        );
+        assert_eq!(
+            effective_max_bytes(DownloadMode::Base64, DEFAULT_MAX_ATTACHMENT_BYTES),
+            MAX_INLINE_BASE64_BYTES
+        );
+        assert_eq!(effective_max_bytes(DownloadMode::Text, 1024), 1024);
+    }
+
+    #[test]
+    fn validate_upload_path_enforces_roots_and_blocks_sensitive_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let allowed_dir = tmp.path().join("docs");
+        let ssh_dir = tmp.path().join(".ssh");
+        let outside_dir = tmp.path().join("other");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let good_file = allowed_dir.join("quote.pdf");
+        let secret_file = ssh_dir.join("id_ed25519");
+        let env_file = allowed_dir.join(".env.local");
+        let outside_file = outside_dir.join("notes.txt");
+        std::fs::write(&good_file, b"pdf").unwrap();
+        std::fs::write(&secret_file, b"key").unwrap();
+        std::fs::write(&env_file, b"SECRET=1").unwrap();
+        std::fs::write(&outside_file, b"hi").unwrap();
+
+        // Default (no roots): regular file allowed, .ssh and .env blocked
+        assert!(validate_upload_path(&good_file, &[]).is_ok());
+        assert!(matches!(
+            validate_upload_path(&secret_file, &[]),
+            Err(AppError::Refused(_))
+        ));
+        assert!(matches!(
+            validate_upload_path(&env_file, &[]),
+            Err(AppError::Refused(_))
+        ));
+
+        // With explicit attachment_roots: inside allowed, outside refused
+        let roots = vec![allowed_dir.clone()];
+        assert!(validate_upload_path(&good_file, &roots).is_ok());
+        assert!(matches!(
+            validate_upload_path(&outside_file, &roots),
+            Err(AppError::Refused(_))
+        ));
+
+        // Symlink inside allowed root pointing outside is refused
+        #[cfg(unix)]
+        {
+            let link = allowed_dir.join("escape.txt");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            assert!(matches!(
+                validate_upload_path(&link, &roots),
+                Err(AppError::Refused(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_save_dir_confines_downloads_to_allowed_roots() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let allowed_root = tmp.path().join("downloads");
+        let outside_dir = tmp.path().join("autostart");
+        std::fs::create_dir_all(&allowed_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let roots = vec![allowed_root.clone()];
+        let nested_new = allowed_root.join("job-6242");
+        assert!(validate_save_dir(&nested_new, &roots).is_ok());
+        assert!(matches!(
+            validate_save_dir(&outside_dir, &roots),
+            Err(AppError::Refused(_))
+        ));
+        assert!(matches!(
+            validate_save_dir(&allowed_root.join("../autostart"), &roots),
+            Err(AppError::Refused(_))
+        ));
+
+        // Planted symlink at <root>/<account> escaping outside root is refused
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, allowed_root.join("nat")).unwrap();
+            let att = AttachmentInfo {
+                name: Some("hello.txt".into()),
+                content_type: Some("text/plain".into()),
+                size: 5,
+                blob_id: Some("b1".into()),
+                part_id: Some("2".into()),
+                disposition: None,
+                cid: None,
+                is_inline: false,
+                sha256: None,
+                parent_email_part_id: None,
+            };
+            let err = build_download_result(
+                &att,
+                "b1",
+                b"hello",
+                DownloadMode::File,
+                "nat",
+                "m1",
+                Some(&allowed_root),
+            )
+            .unwrap_err();
+            assert!(matches!(err, AppError::Refused(_)));
+        }
     }
 }

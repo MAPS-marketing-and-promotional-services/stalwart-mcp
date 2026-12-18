@@ -1,5 +1,6 @@
 use crate::jmap::attachment::{
     DEFAULT_MAX_ATTACHMENT_BYTES, DownloadMode, HARD_MAX_ATTACHMENT_BYTES, build_download_result,
+    effective_max_bytes, validate_save_dir, validate_upload_path,
 };
 use crate::jmap::folder::ParentChange;
 use crate::jmap::mail::{
@@ -446,6 +447,7 @@ async fn upload_compose_attachments(
     client: &crate::jmap::JmapClient,
     inputs: &[AttachmentInput],
     is_http: bool,
+    attachment_roots: &[std::path::PathBuf],
 ) -> Result<Vec<ComposeAttachment>, ErrorData> {
     let mut uploaded = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -469,8 +471,9 @@ async fn upload_compose_attachments(
                         None,
                     ));
                 }
-                let path = Path::new(path_str);
-                let meta = std::fs::metadata(path).map_err(|e| {
+                let canon_path = validate_upload_path(Path::new(path_str), attachment_roots)
+                    .map_err(ErrorData::from)?;
+                let meta = std::fs::metadata(&canon_path).map_err(|e| {
                     ErrorData::invalid_params(
                         format!("Cannot read attachment '{path_str}': {e}"),
                         None,
@@ -484,7 +487,7 @@ async fn upload_compose_attachments(
                         None,
                     ));
                 }
-                let bytes = std::fs::read(path).map_err(|e| {
+                let bytes = std::fs::read(&canon_path).map_err(|e| {
                     ErrorData::invalid_params(
                         format!("Cannot read attachment '{path_str}': {e}"),
                         None,
@@ -495,7 +498,8 @@ async fn upload_compose_attachments(
                     .clone()
                     .filter(|n| !n.trim().is_empty())
                     .or_else(|| {
-                        path.file_name()
+                        canon_path
+                            .file_name()
                             .and_then(|n| n.to_str())
                             .map(str::to_string)
                     })
@@ -845,10 +849,18 @@ impl StalwartMcp {
             ));
         }
 
-        let max_bytes = args
-            .max_bytes
-            .unwrap_or(DEFAULT_MAX_ATTACHMENT_BYTES)
-            .min(HARD_MAX_ATTACHMENT_BYTES);
+        let max_bytes = effective_max_bytes(
+            mode,
+            args.max_bytes
+                .unwrap_or(DEFAULT_MAX_ATTACHMENT_BYTES)
+                .min(HARD_MAX_ATTACHMENT_BYTES),
+        );
+        let validated_save_dir = args
+            .save_dir
+            .as_deref()
+            .map(|d| validate_save_dir(Path::new(d), &self.capabilities.attachment_roots))
+            .transpose()
+            .map_err(ErrorData::from)?;
 
         tracing::info!(
             event = "mail_download_attachment",
@@ -885,7 +897,6 @@ impl StalwartMcp {
             .map_err(ErrorData::from)?;
 
         let account_label = args.account.as_deref().unwrap_or("default");
-        let save_dir = args.save_dir.as_deref().map(Path::new);
         let result = build_download_result(
             &att,
             &blob_id,
@@ -893,7 +904,7 @@ impl StalwartMcp {
             mode,
             account_label,
             &args.email_id,
-            save_dir,
+            validated_save_dir.as_deref(),
         )
         .map_err(ErrorData::from)?;
 
@@ -1198,6 +1209,7 @@ impl StalwartMcp {
             client,
             &args.attachments,
             self.transport() == Transport::Http,
+            &self.capabilities.attachment_roots,
         )
         .await?;
 
@@ -1266,6 +1278,7 @@ impl StalwartMcp {
                 client,
                 &args.add_attachments,
                 self.transport() == Transport::Http,
+                &self.capabilities.attachment_roots,
             )
             .await?
         };
@@ -1354,6 +1367,7 @@ impl StalwartMcp {
             client,
             &args.attachments,
             self.transport() == Transport::Http,
+            &self.capabilities.attachment_roots,
         )
         .await?;
 
