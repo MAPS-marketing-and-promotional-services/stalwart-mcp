@@ -849,10 +849,9 @@ impl JmapClient {
 
         set.destroy(email_ids);
 
-        let mut response = request
-            .send_set_email()
-            .await
-            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let mut response = self
+            .run_jmap_once(|| async { request.send_set_email().await.map_err(classify_jmap_error) })
+            .await?;
 
         destroyed_count(&mut response)
     }
@@ -948,9 +947,10 @@ impl JmapClient {
         bytes: Vec<u8>,
         content_type: &str,
     ) -> Result<String, AppError> {
+        let raw = self.raw()?;
+        let template = self.upload_url_template();
         let uploaded = self
-            .raw()?
-            .upload(&self.upload_url_template(), content_type, bytes)
+            .run_jmap_once(|| async move { raw.upload(&template, content_type, bytes).await })
             .await?;
         Ok(uploaded.blob_id)
     }
@@ -974,10 +974,9 @@ impl JmapClient {
         );
         let create_id = creation_id(email.create_id())?;
 
-        let mut response = request
-            .send_set_email()
-            .await
-            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let mut response = self
+            .run_jmap_once(|| async { request.send_set_email().await.map_err(classify_jmap_error) })
+            .await?;
 
         created_email_id(&mut response, &create_id)
     }
@@ -1161,10 +1160,14 @@ impl JmapClient {
         );
         let create_id = creation_id(email.create_id())?;
 
-        let mut create_resp = create_req
-            .send_set_email()
-            .await
-            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let mut create_resp = self
+            .run_jmap_once(|| async {
+                create_req
+                    .send_set_email()
+                    .await
+                    .map_err(classify_jmap_error)
+            })
+            .await?;
         let new_id = created_email_id(&mut create_resp, &create_id)?;
 
         // Re-verify the superseded email is still a $draft immediately before destroying
@@ -1252,10 +1255,9 @@ impl JmapClient {
             .email_id(format!("#{email_create_id}"));
         let submission_create_id = creation_id(submission.create_id())?;
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| AppError::JmapRequest(e.to_string()))?;
+        let response = self
+            .run_jmap_once(|| async { request.send().await.map_err(classify_jmap_error) })
+            .await?;
         let (email_id, submitted) = split_send_responses(
             response.unwrap_method_responses(),
             &email_create_id,
@@ -1346,8 +1348,11 @@ impl JmapClient {
                 }
             }
         });
-        let mut set_resp: crate::jmap::raw::SetResponse = raw
-            .call_as(&[JMAP_MAIL, JMAP_SUBMISSION], EMAIL_SUBMISSION_SET, args)
+        let mut set_resp: crate::jmap::raw::SetResponse = self
+            .run_jmap_once(|| async {
+                raw.call_as(&[JMAP_MAIL, JMAP_SUBMISSION], EMAIL_SUBMISSION_SET, args)
+                    .await
+            })
             .await?;
         let created = set_resp.created_one(EMAIL_SUBMISSION_SET, "s0")?;
         let submission_id = created

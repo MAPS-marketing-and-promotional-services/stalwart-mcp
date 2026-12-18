@@ -79,7 +79,7 @@ impl From<AppError> for ErrorData {
                 ErrorData::internal_error(format!("Local I/O error: {msg}"), None)
             }
             AppError::UpstreamBusy(msg) => {
-                ErrorData::invalid_request(format!("Upstream server busy: {msg}"), None)
+                ErrorData::internal_error(format!("Upstream server busy (retryable): {msg}"), None)
             }
             AppError::UpstreamTimeout => ErrorData::internal_error(
                 "Upstream JMAP request timed out; try a smaller batch or retry",
@@ -127,5 +127,12 @@ mod tests {
     fn request_failures_stay_opaque() {
         let data = ErrorData::from(AppError::JmapRequest("secret detail".into()));
         assert!(!data.message.contains("secret detail"));
+    }
+
+    #[test]
+    fn upstream_busy_uses_retryable_internal_error_code() {
+        let data = ErrorData::from(AppError::UpstreamBusy("limit reached".into()));
+        assert_eq!(data.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(data.message.contains("retryable"), "{data:?}");
     }
 }

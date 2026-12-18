@@ -160,6 +160,23 @@ impl JmapClient {
         })
     }
 
+    /// Execute a non-idempotent JMAP write under the per-account concurrency
+    /// semaphore WITHOUT retrying, so parallel writes do not double-execute
+    /// (e.g. double-send or duplicate draft) while still respecting Stalwart's
+    /// concurrent request cap.
+    pub(crate) async fn run_jmap_once<T, F, Fut>(&self, op: F) -> Result<T, AppError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, AppError>>,
+    {
+        let _permit = self
+            .concurrency
+            .acquire()
+            .await
+            .map_err(|_| AppError::JmapRequest("concurrency semaphore closed".into()))?;
+        op().await
+    }
+
     /// Execute a JMAP call under the per-account concurrency semaphore with
     /// jittered retry on transient concurrency/rate-limit rejections.
     pub(crate) async fn run_jmap<T, F, Fut>(&self, mut op: F) -> Result<T, AppError>
