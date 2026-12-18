@@ -4,7 +4,7 @@ use crate::jmap::attachment::{
 use crate::jmap::folder::ParentChange;
 use crate::jmap::mail::{
     ComposeAttachment, ComposeEmail, DEFAULT_MAX_TOTAL_BODY_CHARS, GetEmailOptions, HydrateOptions,
-    MAX_BATCH_IDS, SearchFilters,
+    MAX_BATCH_IDS, SearchFilters, UpdateDraft,
 };
 use crate::jmap::thread::{self, ThreadOptions};
 use crate::mcp::StalwartMcp;
@@ -325,6 +325,37 @@ pub struct DraftArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateDraftArgs {
+    /// Account name to use. Omit for the default account.
+    pub account: Option<String>,
+    /// Email ID of the existing draft to update (must carry the $draft keyword)
+    pub id: String,
+    /// Optional new sending identity email or ID (omitting preserves the draft's From address)
+    pub from: Option<String>,
+    /// Replacement To recipient list (omitting preserves existing To recipients)
+    pub to: Option<Vec<String>>,
+    /// Replacement CC recipient list (omitting preserves existing CC; pass [] to clear)
+    pub cc: Option<Vec<String>>,
+    /// Replacement BCC recipient list (omitting preserves existing BCC; pass [] to clear)
+    pub bcc: Option<Vec<String>>,
+    /// Replacement subject (omitting preserves existing subject)
+    pub subject: Option<String>,
+    /// Replacement plain text body (omitting preserves existing body; setting body without html_body drops stale HTML)
+    pub body: Option<String>,
+    /// Replacement HTML body (omitting preserves existing HTML unless body changed; pass "" to clear HTML)
+    pub html_body: Option<String>,
+    /// New attachments to upload and append to the draft (use file_path on stdio, or base64 + name)
+    #[serde(default)]
+    pub add_attachments: Vec<AttachmentInput>,
+    /// Existing attachments to remove, matched by blob_id or filename (case-insensitive)
+    #[serde(default)]
+    pub remove_attachments: Vec<String>,
+    /// Drop all existing attachments before applying add_attachments (default: false)
+    #[serde(default)]
+    pub clear_attachments: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SendArgs {
     /// Account name to use. Omit for the default account.
     pub account: Option<String>,
@@ -509,6 +540,8 @@ async fn upload_compose_attachments(
             blob_id,
             name,
             content_type,
+            disposition: None,
+            cid: None,
         });
     }
     Ok(uploaded)
@@ -1187,6 +1220,76 @@ impl StalwartMcp {
 
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Draft saved with ID: {draft_id}"
+        ))]))
+    }
+
+    #[tool(
+        description = "Update an existing draft in place (preserves omitted fields, reply threading, and existing attachments; supports adding/removing/clearing attachments). Verifies the target is a $draft before replacing it and returns the new draft ID."
+    )]
+    pub async fn mail_update_draft(
+        &self,
+        Parameters(args): Parameters<UpdateDraftArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.rate_limiters.check("mail_update_draft")?;
+        if args.id.trim().is_empty() {
+            return Err(ErrorData::invalid_params(
+                "Draft 'id' cannot be empty",
+                None,
+            ));
+        }
+        if let Some(ref to) = args.to {
+            validate_recipients(to)?;
+        }
+        if let Some(ref cc) = args.cc {
+            validate_recipients(cc)?;
+        }
+        if let Some(ref bcc) = args.bcc {
+            validate_recipients(bcc)?;
+        }
+
+        tracing::info!(
+            event = "mail_update_draft",
+            account = ?args.account,
+            id = %args.id,
+            "Updating draft"
+        );
+
+        let client = self
+            .accounts
+            .get(args.account.as_deref())
+            .map_err(ErrorData::from)?;
+
+        let added_attachments = if args.add_attachments.is_empty() {
+            Vec::new()
+        } else {
+            upload_compose_attachments(
+                client,
+                &args.add_attachments,
+                self.transport() == Transport::Http,
+            )
+            .await?
+        };
+
+        let new_id = client
+            .update_draft(&UpdateDraft {
+                id: &args.id,
+                from: args.from.as_deref(),
+                to: args.to.as_deref(),
+                cc: args.cc.as_deref(),
+                bcc: args.bcc.as_deref(),
+                subject: args.subject.as_deref(),
+                body: args.body.as_deref(),
+                html_body: args.html_body.as_deref(),
+                add_attachments: &added_attachments,
+                remove_attachments: &args.remove_attachments,
+                clear_attachments: args.clear_attachments,
+            })
+            .await
+            .map_err(ErrorData::from)?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Draft updated. New draft ID: {new_id} (replaced {})",
+            args.id
         ))]))
     }
 
